@@ -40,32 +40,59 @@ def build_checklist(findings: List[Finding]) -> List[Dict]:
     steps: List[Dict] = []
 
     auto = [f for f in findings if f.rule.startswith(AUTO_RULES) and sev_rank(f.severity) >= sev_rank("high")]
-    if auto:
-        steps.append({
-            "title": "Contain first: remove or review auto-running entries",
-            "why": "If something here is malicious it can capture the replacement credentials you create next. "
-                   "Fix persistence before rotating anything.",
-            "items": ["%s: %s" % (f.path, f.title) for f in auto],
-        })
 
     by_provider: "OrderedDict[str, List[Finding]]" = OrderedDict()
     for f in findings:
         if f.provider and f.fingerprint and not f.context and f.rule != "drift.credential_removed":
             by_provider.setdefault(f.provider, []).append(f)
-    if by_provider:
-        items = []
-        for prov, fs in sorted(by_provider.items(), key=lambda kv: -max(sev_rank(f.severity) for f in kv[1])):
-            name, where = PROVIDERS.get(prov, PROVIDERS["unknown"])
-            paths = sorted({f.path for f in fs})
-            items.append("%s: %d credential(s) in %s. Revoke at: %s" % (name, len({f.fingerprint for f in fs}),
-                                                                      ", ".join(paths[:4]) + (" ..." if len(paths) > 4 else ""),
-                                                                      where))
+    cred_items = []
+    for prov, fs in sorted(by_provider.items(), key=lambda kv: -max(sev_rank(f.severity) for f in kv[1])):
+        name, where = PROVIDERS.get(prov, PROVIDERS["unknown"])
+        paths = sorted({f.path for f in fs})
+        cred_items.append("%s: %d credential(s) in %s. Revoke at: %s" % (
+            name, len({f.fingerprint for f in fs}), ", ".join(paths[:4]) + (" ..." if len(paths) > 4 else ""), where))
+
+    # When something that runs automatically looks dangerous, the machine may be compromised. Sources disagree on the
+    # order, so the checklist reconciles them: stop using the machine, revoke the exposed credentials promptly from a
+    # clean device (waiting only helps an attacker), remove the persistence, and create replacements only somewhere
+    # trusted (anything created or typed on a machine that still runs the entries can be captured again).
+    if auto:
         steps.append({
-            "title": "Revoke, then reissue, the credentials listed here",
-            "why": "A credential that was readable on this machine should be treated as exposed if the machine "
-                   "or a package you installed was compromised. Revoke the old one before creating its replacement.",
-            "items": items,
+            "title": "Isolate: treat this machine as suspect",
+            "why": "Something here runs automatically and looks dangerous. Until it is removed, assume anything you type or "
+                   "create on this machine can be captured.",
+            "items": ["Stop using it for sensitive work and, if you can, disconnect it from the network.",
+                      "Do the revoke step below from a different, clean device."],
         })
+    if cred_items:
+        if auto:
+            steps.append({
+                "title": "Revoke the exposed credentials (from a clean device)",
+                "why": "Revoking promptly limits what a thief can do. Do not create replacements on this machine yet. "
+                       "One advisory reports that some worms delete local files when their stolen tokens are revoked "
+                       "(single source, unconfirmed): copy off anything you cannot lose first.",
+                "items": cred_items,
+            })
+        else:
+            steps.append({
+                "title": "Revoke, then reissue, the credentials listed here",
+                "why": "A credential that was readable on this machine should be treated as exposed if the machine "
+                       "or a package you installed was compromised. Revoke the old one before creating its replacement.",
+                "items": cred_items,
+            })
+    if auto:
+        steps.append({
+            "title": "Remove or review the auto-running entries",
+            "why": "If any of these is malicious it can capture the replacement credentials you create next.",
+            "items": ["%s: %s" % (f.path, f.title) for f in auto],
+        })
+        if cred_items:
+            steps.append({
+                "title": "Reissue credentials only from a trusted environment",
+                "why": "Create new keys only after the entries above are removed and this machine is verified, or from "
+                       "a clean device. Never create them on the suspect machine before that.",
+                "items": ["Re-create each revoked credential, then update the services that used it."],
+            })
 
     mcp = [f for f in findings if f.rule.startswith("mcp.") and not (f.rule in _IN_CONTAINMENT_STEP and sev_rank(f.severity) >= sev_rank("high"))]
     if mcp:

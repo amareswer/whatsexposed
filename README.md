@@ -14,9 +14,10 @@ survives removing the package. whatsexposed finds both halves and tells you the 
    `Exposure: 2 credential(s) (anthropic 1, github 1) | 1 file(s) readable by other users | 1 auto-running entry`.
 2. **Anything that runs automatically.** Claude Code hooks, VS Code tasks set to run when a folder opens, MCP servers
    (unpinned `npx`, shell wrappers, credentials written into config), and invisible Unicode in agent instruction files.
-3. **A containment-first response checklist.** Remove the auto-running persistence *first*, then revoke and reissue
-   credentials provider by provider (with the revoke page for each). Rotating before removing persistence can hand the
-   replacement credentials to whatever planted it.
+3. **An ordered response checklist.** If something that runs automatically looks dangerous: isolate the machine, revoke the
+   exposed credentials from a clean device (with the revoke page for each provider), remove the auto-running entries, and
+   only then create replacements, from a trusted environment. Created on a machine that still runs the entries, new
+   credentials can be captured again. If you only have exposed credentials, it is simply revoke, then reissue.
 4. **Drift against a baseline** (new hooks, tasks, MCP servers, files and credentials). Baselines store hashes and
    fingerprints, never secrets.
 
@@ -91,20 +92,27 @@ Summary: critical 1, high 4, medium 3, low 0, info 0
     evidence: npx -y some-mcp-helper
 
 RESPONSE CHECKLIST (do in this order)
-1. Contain first: remove or review auto-running entries
-   If something here is malicious it can capture the replacement credentials you create next. Fix persistence before rotating anything.
-   - .claude/settings.json: Agent hook runs a command automatically (SessionStart); looks malicious: downloads and pipes to a shell
-   - .vscode/tasks.json: VS Code task runs when the folder is opened
-2. Revoke, then reissue, the credentials listed here
-   A credential that was readable on this machine should be treated as exposed if the machine or a package you installed was compromised. Revoke the o
+1. Isolate: treat this machine as suspect
+   Something here runs automatically and looks dangerous. Until it is removed, assume anything you type or create on this machine can be captured.
+   - Stop using it for sensitive work and, if you can, disconnect it from the network.
+   - Do the revoke step below from a different, clean device.
+2. Revoke the exposed credentials (from a clean device)
+   Revoking promptly limits what a thief can do. Do not create replacements on this machine yet. One advisory reports that some worms delete local files when their stolen
    - Unrecognised secret: 1 credential(s) in .mcp.json. Revoke at: identify which service issued it, then revoke it there
    - GitHub: 1 credential(s) in deploy/notes.py. Revoke at: https://github.com/settings/tokens
    - Anthropic: 1 credential(s) in .env. Revoke at: https://console.anthropic.com/settings/keys
-3. Review MCP servers
+3. Remove or review the auto-running entries
+   If any of these is malicious it can capture the replacement credentials you create next.
+   - .claude/settings.json: Agent hook runs a command automatically (SessionStart); looks malicious: downloads and pipes to a shell
+   - .vscode/tasks.json: VS Code task runs when the folder is opened
+4. Reissue credentials only from a trusted environment
+   Create new keys only after the entries above are removed and this machine is verified, or from a clean device. Never create them on the suspect machine before that.
+   - Re-create each revoked credential, then update the services that used it.
+5. Review MCP servers
    MCP servers run code or feed tool descriptions to your agent.
    - .mcp.json: MCP server 'helper' has a credential written into its config (API_KEY)
    - .mcp.json: MCP server 'helper' runs a package without an exact version (some-mcp-helper), so each start can fetch new code
-4. Check for misuse and verify
+6. Check for misuse and verify
    Revoking stops future use only.
    - Review each provider's audit or usage log for activity you did not do.
    - Re-run whatsexposed, confirm the findings are gone, then save a new baseline.
@@ -124,9 +132,12 @@ RESPONSE CHECKLIST (do in this order)
    - *exposure*: credential files readable by other users, and invisible Unicode in agent instruction files.
 4. **Tidy.** Findings in test and example paths are demoted and kept out of the headline numbers; the same secret is reported once;
    every secret is redacted before anything is printed or stored.
-5. **Report.** You get the Exposure line, findings by severity, and a checklist ordered **contain, revoke, review, verify**:
-   remove auto-running entries first, because anything that planted them can steal the replacement credentials you create next;
-   then revoke each exposed credential at its provider (links included); then review MCP servers; then re-scan.
+5. **Report.** You get the Exposure line, findings by severity, and a response checklist. When auto-running entries look
+   dangerous the order is **isolate, revoke from a clean device, remove the entries, reissue from a trusted environment**
+   (then review MCP servers and re-scan). Revoking promptly limits what a thief can do; creating replacements only on a
+   trusted device stops them being captured again. Published advice on the exact order differs, and one advisory reports
+   that some worms delete local files when stolen tokens are revoked (single source, unconfirmed), so the checklist says to
+   copy off anything you cannot lose first.
 6. **Optional baseline.** A snapshot of file hashes and secret *fingerprints* (never the secrets). A later scan against it reports
    new or changed hooks, tasks, MCP servers, files and credentials.
 
@@ -159,7 +170,7 @@ whatsexposed. Treat it as a map of who covers what, not a benchmark. The underly
 
 **Use it alongside** gitleaks or trufflehog (history and verification) and ecc-agentshield (hook rules, score, CI gate).
 What whatsexposed adds: credentials at rest across tool stores and source in one inventory, permission exposure,
-run-on-open tasks, and an ordered contain-then-revoke checklist. It is a single file-tree walk with no dependencies,
+run-on-open tasks, and an ordered response checklist. It is a single file-tree walk with no dependencies,
 so it also suits locked-down machines and CI images.
 
 ## Safety guarantees
