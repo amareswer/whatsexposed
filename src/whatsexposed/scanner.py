@@ -1,0 +1,314 @@
+"""Read-only scanner. Never follows symlinks, never leaves the given root, never uses the network.
+
+Anything it could not examine is reported (never silently skipped) when it matters: an agent or
+credential config that was too large, binary, unreadable or outside the root becomes a finding,
+because hiding persistence in a file the scanner skips is an obvious evasion.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import stat
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, Iterator, List, Optional, Tuple
+
+from . import catalog
+from .agentcfg import ANALYZERS
+from .credentials import scan_text
+from .models import Finding, sev_rank
+
+MAX_BYTES = 1_000_000
+MAX_FILES = 200_000
+SKIP_DIRS = {
+    ".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache",
+    ".pytest_cache", "dist", "build", ".next", ".cache", "site-packages",
+}
+
+
+@dataclass
+class ScanResult:
+    root: str
+    home_mode: bool
+    findings: List[Finding] = field(default_factory=list)
+    files: Dict[str, dict] = field(default_factory=dict)  # rel -> {"kinds","sha256","hooks","mcp","tasks"}
+    credentials: Dict[str, dict] = field(default_factory=dict)  # fingerprint -> {"path","rule","provider"}
+    scanned: int = 0
+    skipped: Dict[str, int] = field(
+        default_factory=lambda: {"symlink": 0, "outside_root": 0, "special": 0, "too_large": 0,
+                                 "binary": 0, "unreadable": 0, "unreadable_dir": 0}
+    )
+
+
+def _inside(root_real: str, path: Path) -> bool:
+    """True only if the file's real location (every ancestor resolved) is inside the real root."""
+    try:
+        real = os.path.realpath(str(path))
+    except OSError:
+        return False
+    return real == root_real or real.startswith(root_real + os.sep)
+
+
+def _iter_tree(root: Path, res: ScanResult) -> Iterator[Tuple[Path, str]]:
+    def onerror(err: OSError) -> None:
+        res.skipped["unreadable_dir"] += 1
+        name = getattr(err, "filename", None)
+        rel = os.path.relpath(name, str(root)) if isinstance(name, str) else "?"
+        res.findings.append(Finding("scan.unreadable_dir", "medium",
+                                    "A directory could not be read, so its contents were NOT checked", rel))
+
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(str(root), followlinks=False, onerror=onerror):
+        kept = []
+        for d in dirnames:
+            full = os.path.join(dirpath, d)
+            if d in SKIP_DIRS:
+                continue
+            if os.path.islink(full):
+                res.skipped["symlink"] += 1
+                continue
+            kept.append(d)
+        dirnames[:] = sorted(kept)
+        for f in sorted(filenames):
+            count += 1
+            if count > MAX_FILES:
+                res.findings.append(Finding(
+                    "scan.truncated", "high",
+                    "Scan stopped after %d files; the rest of the tree was NOT checked" % MAX_FILES,
+                    os.path.relpath(dirpath, str(root))))
+                return
+            p = Path(dirpath) / f
+            yield p, p.relative_to(root).as_posix()
+
+
+def _iter_home(root: Path, res: ScanResult) -> Iterator[Tuple[Path, str]]:
+    seen = set()
+    candidates: List[Path] = [root / rel for rel in catalog.HOME_PATHS]
+    for pattern in catalog.HOME_GLOBS:
+        candidates.extend(sorted(root.glob(pattern)))
+    for p in candidates:
+        rel = p.relative_to(root).as_posix()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        if os.path.lexists(str(p)):
+            yield p, rel
+
+
+def _skip_finding(rel: str, why: str) -> Optional[Finding]:
+    """A skipped agent/credential config is itself a finding: hiding persistence there must not look clean."""
+    if catalog.classify(rel):
+        return Finding("scan.config_skipped", "high",
+                       "Agent/credential config was NOT analyzed (%s)" % why, rel,
+                       detail="An attacker can hide persistence in a file the scanner cannot read. Inspect it by hand.")
+    return None
+
+
+def _read(path: Path, rel: str, res: ScanResult) -> Optional[Tuple[str, os.stat_result]]:
+    try:
+        lst = os.lstat(str(path))
+    except OSError:
+        res.skipped["unreadable"] += 1
+        f = _skip_finding(rel, "unreadable")
+        if f:
+            res.findings.append(f)
+        return None
+    if stat.S_ISLNK(lst.st_mode):
+        res.skipped["symlink"] += 1
+        return None
+    if not stat.S_ISREG(lst.st_mode):  # FIFOs, sockets and devices are never opened (a FIFO would block forever)
+        res.skipped["special"] += 1
+        return None
+    if lst.st_size > MAX_BYTES:
+        res.skipped["too_large"] += 1
+        f = _skip_finding(rel, "larger than 1 MB")
+        if f:
+            res.findings.append(f)
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        res.skipped["unreadable"] += 1
+        f = _skip_finding(rel, "unreadable")
+        if f:
+            res.findings.append(f)
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            res.skipped["special"] += 1
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = fh.read(MAX_BYTES + 1)
+    except OSError:
+        res.skipped["unreadable"] += 1
+        f = _skip_finding(rel, "unreadable")
+        if f:
+            res.findings.append(f)
+        return None
+    finally:
+        os.close(fd)
+    if len(data) > MAX_BYTES:
+        res.skipped["too_large"] += 1
+        f = _skip_finding(rel, "larger than 1 MB")
+        if f:
+            res.findings.append(f)
+        return None
+    if b"\0" in data[:4096]:
+        res.skipped["binary"] += 1
+        f = _skip_finding(rel, "binary content")
+        if f:
+            res.findings.append(f)
+        return None
+    return data.decode("utf-8", errors="replace"), st
+
+
+_CRED_SEVERITY = [("cred_store", "low"), ("env_file", "medium")]
+
+# Directories and file names that conventionally hold test data (kept deliberately conservative: no "examples").
+_TEST_PATH = re.compile(
+    r"(^|/)(tests?|testing|__tests__|testdata|test_data|fixtures?|__fixtures__|specs?|mocks?|expectations|cassettes|recordings)(/|$)"
+    r"|(_tests?|\.tests?|\.spec)\.[a-z0-9]+$|(^|/)test_[^/]*$",
+    re.I,
+)
+
+
+# Labelled assignments ("password: ...", "secret_key = ...") are checked in config-like files, not in source code,
+# where such names are mostly code identifiers. Source code is still checked for known token formats.
+_CONFIG_EXT = (".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".properties", ".tf", ".tfvars", ".json", ".sh",
+               ".bash", ".zsh", ".env")
+_CONFIG_NAMES = {".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile"}
+
+
+def _config_like(rel: str) -> bool:
+    low = rel.lower()
+    name = low.rsplit("/", 1)[-1]
+    return low.endswith(_CONFIG_EXT) or name in _CONFIG_NAMES or name.startswith(".env")
+
+
+# Findings from guesswork (labelled values, URL passwords, Bearer headers) are demoted in example env files and docs, where
+# demo values are the norm. Known token FORMATS stay at full severity there: a real key pasted into a README is a leak.
+_HEURISTIC_RULES = ("cred.assigned_secret", "cred.url_password", "cred.bearer_token")
+_EXAMPLE_FILE = re.compile(r"(\.env\.(example|sample|template|dist)$)|(\.(example|sample|template|dist)$)", re.I)
+_DOC_EXT = (".md", ".mdx", ".rst", ".txt", ".adoc")
+
+
+def _is_example_or_doc(rel: str) -> bool:
+    low = rel.lower()
+    return bool(_EXAMPLE_FILE.search(low)) or low.endswith(_DOC_EXT)
+
+
+def _first_cfg_test_line(text: str) -> int:
+    """Rust keeps unit tests inline after #[cfg(test)]; everything below it is test code."""
+    i = text.find("#[cfg(test)]")
+    return text.count("\n", 0, i) + 1 if i >= 0 else 0
+
+
+def _secret_severity(kinds: List[str]) -> str:
+    for kind, sev in _CRED_SEVERITY:
+        if kind in kinds:
+            return sev
+    return "high"
+
+
+def _analyze(rel: str, text: str, st: os.stat_result, res: ScanResult) -> None:
+    kinds = catalog.classify(rel)
+    sev = _secret_severity(kinds)
+    entry: dict = {"kinds": kinds, "hooks": {}, "mcp": {}, "tasks": {}}
+
+    cred_findings = scan_text(
+        text, rel, sev, tool=kinds[0] if kinds else "",
+        assignments=bool(set(kinds) & {"cred_store", "env_file", "mcp_json", "claude_settings", "codex_toml"}) or _config_like(rel),
+        netrc=rel.lower().endswith(".netrc"),
+        pgpass=rel.lower().endswith(".pgpass"),
+    )
+    # Demote credential findings that sit in test/fixture code. They are still reported (a real key pasted into a
+    # test is still a leak) but at most "medium", and they stay out of the exposure count, baseline and revoke list.
+    test_path = bool(_TEST_PATH.search(rel))
+    cfg_test_line = _first_cfg_test_line(text) if rel.endswith(".rs") else 0
+    for f in cred_findings:
+        if test_path or (cfg_test_line and f.line >= cfg_test_line):
+            f.context = "test"
+            if sev_rank(f.severity) > sev_rank("medium"):
+                f.severity = "medium"
+            f.title += " (in a test/fixture path)"
+            f.detail = "This path or code block looks like test data; check it is not a real secret. " + f.detail
+        elif f.rule in _HEURISTIC_RULES and _is_example_or_doc(rel):
+            f.context = "example"
+            if sev_rank(f.severity) > sev_rank("medium"):
+                f.severity = "medium"
+            f.title += " (in an example or documentation file)"
+            f.detail = "Example env files and docs routinely hold demo values; check this is not a real secret. " + f.detail
+    res.findings.extend(cred_findings)
+    real_creds = [f for f in cred_findings if not f.context]
+    for f in real_creds:
+        res.credentials.setdefault(f.fingerprint, {"path": rel, "rule": f.rule, "provider": f.provider})
+
+    for kind in kinds:
+        analyzer = ANALYZERS.get(kind)
+        if not analyzer:
+            continue
+        try:
+            found, facts = analyzer(text, rel)
+        except Exception as exc:  # a malformed file must never hide findings in the rest of the scan
+            res.findings.append(Finding(
+                "cfg.analyzer_error", "medium",
+                "Could not interpret this config (%s); review it by hand" % type(exc).__name__, rel,
+                detail="Unexpected structure. Other files were still scanned."))
+            continue
+        for f in found:
+            if f.fingerprint:
+                res.credentials.setdefault(f.fingerprint, {"path": rel, "rule": f.rule, "provider": f.provider})
+        res.findings.extend(found)
+        for key in ("hooks", "mcp", "tasks"):
+            entry[key].update(facts[key])
+
+    # The same secret can be reported twice (generic assignment + MCP-specific). Keep the more specific one.
+    inline = {f.fingerprint for f in res.findings if f.rule == "mcp.inline_secret" and f.path == rel}
+    if inline:
+        res.findings[:] = [f for f in res.findings
+                           if not (f.rule == "cred.assigned_secret" and f.path == rel and f.fingerprint in inline)]
+
+    # Only warn about loose permissions on files that actually hold a credential (git checkouts make every file 0644).
+    if os.name == "posix" and (st.st_mode & 0o044) and real_creds:  # readable by group or others
+        if "cred_store" in kinds:
+            res.findings.append(
+                Finding("perm.loose", "high", "Credential file is readable by other users", rel,
+                        detail="Run: chmod 600 on this file (whatsexposed never changes permissions itself).",
+                        evidence=oct(stat.S_IMODE(st.st_mode)), tool=kinds[0]))
+        elif "env_file" in kinds:
+            res.findings.append(
+                Finding("perm.loose", "medium", "Environment file is readable by other users", rel,
+                        evidence=oct(stat.S_IMODE(st.st_mode)), tool="env"))
+
+    if kinds or cred_findings:
+        entry["sha256"] = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+        res.files[rel] = entry
+
+
+def scan(root: str, home_mode: bool = False) -> ScanResult:
+    root_path = Path(root).resolve()
+    root_real = os.path.realpath(str(root_path))
+    res = ScanResult(root=str(root_path), home_mode=home_mode)
+    it = _iter_home(root_path, res) if home_mode else _iter_tree(root_path, res)
+    for path, rel in it:
+        if path.is_symlink():
+            res.skipped["symlink"] += 1
+            continue
+        if not _inside(root_real, path):  # e.g. an ancestor directory such as ~/.claude is a symlink elsewhere
+            res.skipped["outside_root"] += 1
+            f = _skip_finding(rel, "its real location is outside the scanned folder")
+            if f:
+                res.findings.append(f)
+            continue
+        got = _read(path, rel, res)
+        if got is None:
+            continue
+        text, st = got
+        res.scanned += 1
+        _analyze(rel, text, st, res)
+    res.findings.sort(key=lambda f: (-sev_rank(f.severity), f.path, f.line))
+    return res

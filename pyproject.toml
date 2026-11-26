@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "whatsexposed"
+version = "0.1.0"
+description = "Zero-dependency, offline audit of credentials at rest and auto-running agent config, with a containment-first response checklist"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+whatsexposed = "whatsexposed.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
