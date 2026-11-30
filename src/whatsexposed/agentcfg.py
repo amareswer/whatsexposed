@@ -234,7 +234,7 @@ def analyze_claude_settings(text: str, rel: str) -> Tuple[List[Finding], Facts]:
                     cmd = h.get("command") if isinstance(h, dict) else None
                     if not isinstance(cmd, str) or not cmd.strip():
                         continue
-                    facts["hooks"][_sha(str(event) + "|" + cmd)] = "%s: %s" % (event, _short(cmd, 80))
+                    facts["hooks"][_sha(str(event) + "|" + cmd)] = "%s: %s" % (_short(str(event), 40), _short(cmd, 80))
                     why = suspicious_reasons(cmd)
                     launcher = bool(LAUNCHER.search(cmd))
                     if why:

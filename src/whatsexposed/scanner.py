@@ -17,11 +17,13 @@ from typing import Dict, Iterator, List, Optional, Tuple
 
 from . import catalog
 from .agentcfg import ANALYZERS
-from .credentials import scan_text
+from .credentials import fingerprint, redact_known, scan_text
 from .models import Finding, sev_rank
 
 MAX_BYTES = 1_000_000
 MAX_FILES = 200_000
+MAX_DEPTH = 256  # directory nesting; deeper trees are reported, never silently skipped
+MAX_FINDINGS = 20_000  # bounds memory on hostile trees; hitting it is itself a high finding
 SKIP_DIRS = {
     ".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache",
     ".pytest_cache", "dist", "build", ".next", ".cache", "site-packages",
@@ -42,6 +44,13 @@ class ScanResult:
     )
 
 
+def _file_key(rel: str) -> str:
+    """Key for res.files / the baseline. A name that held a token is shown redacted, plus a short hash of the real
+    name so two different files can never collapse into one entry (that would hide drift in one of them)."""
+    shown = redact_known(rel)
+    return shown if shown == rel else "%s#%s" % (shown, fingerprint(rel)[:8])
+
+
 def _inside(root_real: str, path: Path) -> bool:
     """True only if the file's real location (every ancestor resolved) is inside the real root."""
     try:
@@ -59,8 +68,25 @@ def _iter_tree(root: Path, res: ScanResult) -> Iterator[Tuple[Path, str]]:
         res.findings.append(Finding("scan.unreadable_dir", "medium",
                                     "A directory could not be read, so its contents were NOT checked", rel))
 
+    # Iterative walk: os.walk recurses, and on Python 3.9 a deeply nested tree raises RecursionError.
     count = 0
-    for dirpath, dirnames, filenames in os.walk(str(root), followlinks=False, onerror=onerror):
+    stack: List[Tuple[str, int]] = [(str(root), 0)]
+    while stack:
+        dirpath, depth = stack.pop()
+        try:
+            with os.scandir(dirpath) as it:
+                entries = list(it)
+        except OSError as err:
+            onerror(err)
+            continue
+        dirnames: List[str] = []
+        filenames: List[str] = []
+        for e in entries:
+            try:
+                is_dir = e.is_dir()
+            except OSError:
+                is_dir = False
+            (dirnames if is_dir else filenames).append(e.name)
         kept = []
         for d in dirnames:
             full = os.path.join(dirpath, d)
@@ -70,7 +96,6 @@ def _iter_tree(root: Path, res: ScanResult) -> Iterator[Tuple[Path, str]]:
                 res.skipped["symlink"] += 1
                 continue
             kept.append(d)
-        dirnames[:] = sorted(kept)
         for f in sorted(filenames):
             count += 1
             if count > MAX_FILES:
@@ -81,6 +106,14 @@ def _iter_tree(root: Path, res: ScanResult) -> Iterator[Tuple[Path, str]]:
                 return
             p = Path(dirpath) / f
             yield p, p.relative_to(root).as_posix()
+        if kept and depth >= MAX_DEPTH:
+            res.findings.append(Finding(
+                "scan.truncated", "high",
+                "Directories nested deeper than %d levels were NOT checked" % MAX_DEPTH,
+                os.path.relpath(dirpath, str(root))))
+            continue
+        for d in sorted(kept, reverse=True):  # reversed so the stack pops them in sorted order, like os.walk
+            stack.append((os.path.join(dirpath, d), depth + 1))
 
 
 def _iter_home(root: Path, res: ScanResult) -> Iterator[Tuple[Path, str]]:
@@ -245,7 +278,7 @@ def _analyze(rel: str, text: str, st: os.stat_result, res: ScanResult) -> None:
     res.findings.extend(cred_findings)
     real_creds = [f for f in cred_findings if not f.context]
     for f in real_creds:
-        res.credentials.setdefault(f.fingerprint, {"path": rel, "rule": f.rule, "provider": f.provider})
+        res.credentials.setdefault(f.fingerprint, {"path": redact_known(rel), "rule": f.rule, "provider": f.provider})
 
     for kind in kinds:
         analyzer = ANALYZERS.get(kind)
@@ -261,16 +294,17 @@ def _analyze(rel: str, text: str, st: os.stat_result, res: ScanResult) -> None:
             continue
         for f in found:
             if f.fingerprint:
-                res.credentials.setdefault(f.fingerprint, {"path": rel, "rule": f.rule, "provider": f.provider})
+                res.credentials.setdefault(f.fingerprint, {"path": redact_known(rel), "rule": f.rule, "provider": f.provider})
         res.findings.extend(found)
         for key in ("hooks", "mcp", "tasks"):
             entry[key].update(facts[key])
 
     # The same secret can be reported twice (generic assignment + MCP-specific). Keep the more specific one.
-    inline = {f.fingerprint for f in res.findings if f.rule == "mcp.inline_secret" and f.path == rel}
+    rel_s = redact_known(rel)
+    inline = {f.fingerprint for f in res.findings if f.rule == "mcp.inline_secret" and f.path == rel_s}
     if inline:
         res.findings[:] = [f for f in res.findings
-                           if not (f.rule == "cred.assigned_secret" and f.path == rel and f.fingerprint in inline)]
+                           if not (f.rule == "cred.assigned_secret" and f.path == rel_s and f.fingerprint in inline)]
 
     # Only warn about loose permissions on files that actually hold a credential (git checkouts make every file 0644).
     if os.name == "posix" and (st.st_mode & 0o044) and real_creds:  # readable by group or others
@@ -286,7 +320,7 @@ def _analyze(rel: str, text: str, st: os.stat_result, res: ScanResult) -> None:
 
     if kinds or cred_findings:
         entry["sha256"] = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
-        res.files[rel] = entry
+        res.files[_file_key(rel)] = entry
 
 
 def scan(root: str, home_mode: bool = False) -> ScanResult:
@@ -295,6 +329,11 @@ def scan(root: str, home_mode: bool = False) -> ScanResult:
     res = ScanResult(root=str(root_path), home_mode=home_mode)
     it = _iter_home(root_path, res) if home_mode else _iter_tree(root_path, res)
     for path, rel in it:
+        if len(res.findings) > MAX_FINDINGS:  # checked on every path, including skipped files and walk errors
+            res.findings.append(Finding(
+                "scan.truncated", "high",
+                "Scan stopped after %d findings; the rest of the tree was NOT checked" % MAX_FINDINGS, rel))
+            break
         if path.is_symlink():
             res.skipped["symlink"] += 1
             continue

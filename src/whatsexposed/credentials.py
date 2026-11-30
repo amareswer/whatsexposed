@@ -53,7 +53,35 @@ PATTERNS = [
 
 # A real PEM block has base64 (or legacy "Proc-Type:"/"DEK-Info:" lines, then base64) right after the header, either on
 # the next line or after a literal "\n" in a JSON/source string. Code that merely mentions the header does not.
-_PEM_BODY = re.compile(r"(?:\s|\\n|\\r)*(?:[A-Za-z-]+: [^\n]*(?:\s|\\n|\\r)+)*[A-Za-z0-9+/=]{40,}")
+# Done by hand, not with nested regex quantifiers, so a hostile file cannot trigger catastrophic backtracking.
+_PEM_HDR = re.compile(r"[A-Za-z-]{1,40}: ")
+_PEM_B64 = re.compile(r"[A-Za-z0-9+/=]{40,}")
+
+
+def _has_pem_body(s: str) -> bool:
+    n = len(s)
+
+    def skip_ws(i: int) -> int:
+        while i < n:
+            if s[i].isspace():
+                i += 1
+            elif s.startswith("\\n", i) or s.startswith("\\r", i):
+                i += 2
+            else:
+                break
+        return i
+
+    i = skip_ws(0)
+    for _ in range(6):  # at most a few "Proc-Type: ..." / "DEK-Info: ..." header lines
+        m = _PEM_HDR.match(s, i)
+        if not m:
+            break
+        j = m.end()
+        while j < n and s[j] != "\n" and not s.startswith("\\n", j) and not s.startswith("\\r", j):
+            j += 1
+        i = skip_ws(j)
+    return bool(_PEM_B64.match(s, i))
+
 
 # The keyword must end the word: "token" and "secretKey" match, "tokenizer", "author" and "secretary" do not.
 # (`(?-i:...)` makes the lookahead case-sensitive, so the capital K of "secretKey" is allowed.)
@@ -61,12 +89,12 @@ _KEYWORDS = r"(?:api[_\-]?key|secret|token|passw(?:or)?d|auth)(?-i:(?![a-z]))"
 
 # "key": "value"  /  key = "value"  (quoted values)
 ASSIGN_QUOTED = re.compile(
-    r"""["']?(?P<key>[A-Za-z0-9_\-]*""" + _KEYWORDS + r"""[A-Za-z0-9_\-]*)["']?\s*[:=]\s*["'](?P<val>[^"'\s]{12,})["']""",
+    r"""(?<![A-Za-z0-9_\-])["']?(?P<key>[A-Za-z0-9_\-]{0,64}""" + _KEYWORDS + r"""[A-Za-z0-9_\-]{0,64})["']?\s{0,20}[:=]\s{0,20}["'](?P<val>[^"'\s]{12,20000})["']""",
     re.I,
 )
 # KEY=value  (bare values, .env / ini style); a trailing "# comment" is allowed
 ASSIGN_BARE = re.compile(
-    r"""^[ \t]*(?:export[ \t]+)?(?P<key>[A-Za-z0-9_.\-/:@]*""" + _KEYWORDS + r"""[A-Za-z0-9_]*)[ \t]*[:=][ \t]*(?P<val>[^\s"'#]{12,})[ \t]*(?:\#.*)?$""",
+    r"""^[ \t]*(?:export[ \t]+)?(?P<key>[A-Za-z0-9_.\-/:@]{0,120}""" + _KEYWORDS + r"""[A-Za-z0-9_]{0,64})[ \t]{0,20}[:=][ \t]{0,20}(?P<val>[^\s"'#]{12,20000})[ \t]*(?:\#.*)?$""",
     re.I | re.M,
 )
 # .netrc style: "machine host login name password VALUE"
@@ -80,10 +108,36 @@ ASSIGN_BEARER = re.compile(r"authorization[\"']?\s*[:=]\s*[\"']?bearer\s+(?P<val
 
 # Used to scrub free text (commands, labels, titles) before it is shown or stored.
 _GENERIC_ASSIGN = re.compile(
-    r"(" + _KEYWORDS + r"[A-Za-z0-9_\-]*\s*[=:]\s*)([\"']?)(?![^\s\"']*\[redacted)([^\s\"']{8,})", re.I
+    r"(" + _KEYWORDS + r"[A-Za-z0-9_\-]{0,64}[\"']?\s{0,20}[=:]\s{0,20}(?:[|>][+-]?\s{1,20})?)([\"']?)(?![^\s\"']*\[redacted)([^\s\"']{8,})", re.I
 )
 _URL_CRED = re.compile(r"(://[^/\s:@]+:)(?![^@\s/]*\[redacted)([^@\s/]+)(@)")
 _BEARER = re.compile(r"(\bbearer\s+)(?![^\s]*\[redacted)([A-Za-z0-9._\-]{12,})", re.I)
+
+
+def _relax(rx: "re.Pattern[str]") -> "re.Pattern[str]":
+    """Same pattern, but a leading/trailing \\b becomes 'not next to a letter or digit'. Over-redacting is safe."""
+    p = rx.pattern
+    if p.startswith(r"\b"):
+        p = "(?<![A-Za-z0-9])" + p[2:]
+    if p.endswith(r"\b"):
+        p = p[:-2] + "(?![A-Za-z0-9])"
+    return re.compile(p, rx.flags)
+
+
+_REDACT_PATTERNS = [_relax(_rx) for _r, _p, _l, _rx in PATTERNS]
+_UNICODE_ESC = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _decode_unicode_escapes(text: str) -> str:
+    """Turn \\uXXXX into the character so an escaped key name ("pass\\u0077ord") cannot dodge scrubbing."""
+    if "\\u" not in text:
+        return text
+
+    def one(m: "re.Match[str]") -> str:
+        cp = int(m.group(1), 16)
+        return m.group(0) if 0xD800 <= cp <= 0xDFFF else chr(cp)
+
+    return _UNICODE_ESC.sub(one, text)
 
 
 def fingerprint(secret: str) -> str:
@@ -190,7 +244,7 @@ def scan_text(
         for m in rx.finditer(text):
             if overlaps(m.start(), m.end()) or PLACEHOLDER_STRICT.search(m.group(0)):
                 continue
-            if rule == "cred.private_key" and not _PEM_BODY.match(text[m.end(): m.end() + 400]):
+            if rule == "cred.private_key" and not _has_pem_body(text[m.end(): m.end() + 400]):
                 continue  # a header string in code (e.g. a PEM parser or a regex), not an actual key block
             if rule == "cred.slack_token" and not re.search(r"\d{6,}", m.group(0)):
                 continue  # real Slack tokens carry long numeric ids; "xoxb-fake-invalid-123" does not
@@ -260,9 +314,17 @@ def scan_text(
 
 def redact_text(text: str) -> str:
     """Scrub credential-looking substrings from free text (commands, labels, titles)."""
-    for _rule, _prov, _label, rx in PATTERNS:
+    text = _decode_unicode_escapes(text)
+    for rx in _REDACT_PATTERNS:
         text = rx.sub(lambda m: redact(m.group(0)), text)
     text = _URL_CRED.sub(lambda m: m.group(1) + redact(m.group(2)) + m.group(3), text)
     text = _BEARER.sub(lambda m: m.group(1) + redact(m.group(2)), text)
     text = _GENERIC_ASSIGN.sub(lambda m: m.group(1) + m.group(2) + redact(m.group(3)), text)
+    return text
+
+
+def redact_known(text: str) -> str:
+    """Redact only well-known token formats (used for file paths, where generic key=value scrubbing would be wrong)."""
+    for rx in _REDACT_PATTERNS:
+        text = rx.sub(lambda m: redact(m.group(0)), text)
     return text

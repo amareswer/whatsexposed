@@ -65,6 +65,22 @@ class Site(http.server.BaseHTTPRequestHandler):
         if self.path == "/slow":
             time.sleep(2)
             return self._send(200, b"x")
+        if self.path == "/badloc":
+            return self._send(302, b"", [("Location", "https://[")])
+        if self.path == "/badsrc":
+            return self._send(200, b'<html><script src="https://["></script></html>', [("Content-Type", "text/html")])
+        if self.path == "/trickle":
+            try:  # one byte every 0.2 s: beats a per-read timeout, never finishes
+                self.send_response(200)
+                self.send_header("Content-Length", "100000")
+                self.end_headers()
+                for _ in range(40):
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                    time.sleep(0.2)
+            except OSError:
+                pass
+            return
         if self.path == "/ctrl":
             return self._send(200, b"<html></html>", [("Content-Type", "text/html"), ("X-Powered-By", "PHP/5.6\x1b[2J")])
         if self.path == "/hardened":
@@ -230,6 +246,31 @@ class FlowTests(SiteCase):
             wc.fetch("example.com", ["93.184.216.34"], "/slow", self.opener, timeout=0.5,
                      deadline=time.monotonic() + 10, max_bytes=1000)
         self.assertEqual(ctx.exception.kind, "timeout")
+
+    def test_trickling_server_cannot_outlast_the_overall_deadline(self):
+        start = time.monotonic()
+        with self.assertRaises(wc.FetchFailed) as ctx:
+            wc.fetch("example.com", ["93.184.216.34"], "/trickle", self.opener, timeout=5, max_bytes=1_000_000,
+                     deadline=time.monotonic() + 1)
+        self.assertEqual(ctx.exception.kind, "timeout")
+        self.assertLess(time.monotonic() - start, 3)
+
+    def test_silent_peer_cannot_hold_a_tls_handshake_past_the_deadline(self):
+        a, b = socket.socketpair()  # b never answers the TLS ClientHello
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        start = time.monotonic()
+        with mock.patch.object(socket, "create_connection", return_value=a):
+            with self.assertRaises(wc.FetchFailed) as ctx:
+                wc.fetch("example.com", ["93.184.216.34"], "/", wc.default_opener, timeout=5, max_bytes=1000,
+                         deadline=time.monotonic() + 0.3)
+        self.assertEqual(ctx.exception.kind, "timeout")
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_malformed_urls_in_responses_do_not_crash(self):
+        loc = self.scan("https://example.com/badloc")
+        self.assertIn("web.redirect_not_followed", self.rules(loc))
+        self.scan("https://example.com/badsrc")  # must not raise
 
     def test_total_time_budget_is_enforced(self):
         with self.assertRaises(wc.FetchFailed):

@@ -40,7 +40,9 @@ class Finding:
         self.title = clean_text(self.title)
         self.detail = clean_text(self.detail)
         self.evidence = clean_text(self.evidence)
-        self.path = _CTRL.sub("?", self.path)
+        from .credentials import redact_known  # local import: credentials imports this module
+
+        self.path = redact_known(_CTRL.sub("?", self.path))
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

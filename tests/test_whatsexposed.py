@@ -897,5 +897,117 @@ class ThirdSetRegressionTests(Base):
         self.assertEqual([(f.context, f.severity) for f in res_cred(res)], [("test", "medium")])
 
 
+
+
+class HardeningRegressionTests(Base):
+    """Findings from the independent Codex review: redaction gaps and hostile-input limits."""
+
+    def test_json_quoted_password_is_redacted_in_hook_text(self):
+        from whatsexposed.credentials import redact_text
+        out = redact_text("""curl --data '{"password":"q7Jv2Lm9Nx4Rb8Yz"}' https://example.com""")
+        self.assertNotIn("q7Jv2Lm9Nx4Rb8Yz", out)
+        self.assertNotIn("Nx4Rb8Yz", redact_text('{"api_key": "abcd1234efgh5678ijkl"}'))
+
+    def test_hook_with_json_password_never_reaches_report_or_baseline(self):
+        settings = {"hooks": {"Stop": [{"hooks": [{"type": "command",
+                    "command": """curl --data '{"password":"q7Jv2Lm9Nx4Rb8Yz"}' https://example.com"""}]}]}}
+        make_tree(self.root, {".claude/settings.json": json.dumps(settings)})
+        res = scan(self.root)
+        blob = json.dumps([f.to_dict() for f in res.findings]) + json.dumps(make_snapshot(res))
+        self.assertNotIn("q7Jv2Lm9Nx4Rb8Yz", blob)
+
+    def test_token_in_hook_event_name_is_redacted_in_baseline(self):
+        settings = {"hooks": {GH: [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}
+        make_tree(self.root, {".claude/settings.json": json.dumps(settings)})
+        blob = json.dumps(make_snapshot(scan(self.root)))
+        self.assertNotIn(GH, blob)
+
+    def test_token_in_filename_is_redacted_in_findings_and_baseline(self):
+        make_tree(self.root, {"notes-%s.env" % GH: "A=1\n", "x.env": "TOKEN=%s\n" % GH})
+        res = scan(self.root)
+        blob = json.dumps([f.to_dict() for f in res.findings]) + json.dumps(make_snapshot(res))
+        self.assertNotIn(GH, blob)
+
+    def test_long_unbroken_line_is_scanned_in_linear_time(self):
+        import time
+        from whatsexposed.credentials import scan_text
+        start = time.monotonic()
+        scan_text("a" * 300_000, "x.json", "medium", "", True)
+        scan_text("password" * 40_000, "x.json", "medium", "", True)
+        scan_text('"' + "a_" * 100_000, "x.json", "medium", "", True)
+        self.assertLess(time.monotonic() - start, 5)
+
+    def test_very_deep_tree_is_reported_not_crashed(self):
+        from whatsexposed import scanner
+        deep = os.path.join(self.root, *["d"] * (scanner.MAX_DEPTH + 40))
+        os.makedirs(deep)
+        res = scan(self.root)
+        self.assertTrue(any(f.rule == "scan.truncated" and "nested deeper" in f.title for f in res.findings))
+
+    def test_tree_walk_order_and_skips_are_unchanged(self):
+        make_tree(self.root, {"b/.env": "A=1\n", "a/.env": "A=1\n", "node_modules/x/.env": "A=1\n", ".env": "A=1\n"})
+        res = scan(self.root)
+        self.assertEqual(list(res.files), [".env", "a/.env", "b/.env"])  # insertion order == traversal order
+
+    def test_finding_count_is_capped(self):
+        from unittest import mock
+        from whatsexposed import scanner
+        make_tree(self.root, {"f%d.txt" % i: "\n".join("key%d = %s" % (j, GH) for j in range(3)) for i in range(10)})
+        with mock.patch.object(scanner, "MAX_FINDINGS", 5):
+            res = scan(self.root)
+        self.assertTrue(any(f.rule == "scan.truncated" and "findings" in f.title for f in res.findings))
+        self.assertLess(res.scanned, 10)  # it really stopped early instead of reading all 10 files
+
+    def test_finding_cap_also_covers_skipped_oversized_configs(self):
+        from unittest import mock
+        from whatsexposed import scanner
+        big = "x" * (scanner.MAX_BYTES + 10)
+        make_tree(self.root, {"p%d/.claude/settings.json" % i: big for i in range(30)})
+        with mock.patch.object(scanner, "MAX_FINDINGS", 5):
+            res = scan(self.root)
+        self.assertTrue(any(f.rule == "scan.truncated" and "findings" in f.title for f in res.findings))
+        self.assertLess(len(res.findings), 15)
+
+    def test_repeated_keywords_and_pathological_lines_stay_fast(self):
+        import time
+        from whatsexposed.credentials import ASSIGN_BARE, ASSIGN_QUOTED, redact_text, scan_text
+        start = time.monotonic()
+        ASSIGN_QUOTED.search("secret_" * 20_000 + "!")
+        ASSIGN_BARE.search("secret_" * 20_000 + "!")
+        redact_text("password" * 40_000)
+        redact_text("token:" * 40_000)
+        scan_text("token" + ":" * 100 + "a" * 200_000 + " b", "x.env", "high", "", True)
+        scan_text("-----BEGIN PRIVATE KEY-----\n" + "A: " * 5_000 + "!", "x", "high")
+        scan_text("password=\"" + "<" * 100_000 + "aB3dE6gH9jK2", "x.json", "medium", "", True)
+        self.assertLess(time.monotonic() - start, 10)
+
+    def test_escaped_and_yaml_keys_are_still_redacted(self):
+        from whatsexposed.credentials import redact_text
+        secret = "q7Jv2Lm9Nx4Rb8Yz"
+        for text in ('{"pass\\u0077ord":"%s"}' % secret, "password: |\n  %s" % secret,
+                     "curl -H 'X-Api-Key: %s'" % secret, "{'password': '%s'}" % secret):
+            self.assertNotIn(secret, redact_text(text), text)
+
+    def test_token_after_underscore_in_a_filename_is_redacted(self):
+        make_tree(self.root, {"notes_%s.env" % GH: "A=1\n"})
+        res = scan(self.root)
+        blob = json.dumps([f.to_dict() for f in res.findings]) + json.dumps(make_snapshot(res))
+        self.assertNotIn(GH, blob)
+        self.assertNotIn(GH[:20], blob)
+
+    def test_two_files_with_similar_secret_names_keep_separate_baseline_entries(self):
+        make_tree(self.root, {"n-%s.env" % GH: "A=1\n", "n-%sB.env" % GH: "A=2\n"})
+        self.assertEqual(len(scan(self.root).files), 2)
+
+    def test_pem_body_check_handles_real_and_fake_keys(self):
+        from whatsexposed.credentials import scan_text
+        body = "A" * 64
+        real = scan_text("-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B\n\n%s\n" % body,
+                         "k.pem", "high")
+        escaped = scan_text('"-----BEGIN PRIVATE KEY-----\\n%s\\n"' % body, "k.json", "high")
+        fake = scan_text("const h = '-----BEGIN PRIVATE KEY-----';", "a.ts", "high")
+        self.assertEqual((len(real), len(escaped), len(fake)), (1, 1, 0))
+
+
 if __name__ == "__main__":
     unittest.main()

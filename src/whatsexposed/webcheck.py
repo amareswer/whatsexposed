@@ -21,6 +21,7 @@ import re
 import secrets
 import socket
 import ssl
+import threading
 import time
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -153,9 +154,26 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         super().__init__(host, port=port, timeout=timeout, context=ctx)
         self._pinned_ip = ip
+        self._raw_sock: Any = None
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            raw, self._raw_sock = self._raw_sock, None
+            if raw is not None:
+                try:
+                    raw.close()
+                except OSError:
+                    pass
 
     def connect(self) -> None:
         sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        try:
+            # wrap_socket takes over the descriptor, so keep a duplicate the watchdog can shut down mid-handshake
+            self._raw_sock = sock.dup()
+        except OSError:
+            self._raw_sock = None
         try:
             self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
         except BaseException:
@@ -179,6 +197,33 @@ class Response:
     tls: Optional[Dict[str, Any]]
 
 
+def _safe_split(url: str):
+    """urlsplit that returns None instead of raising on malformed input (e.g. 'https://[')."""
+    try:
+        return urlsplit(url)
+    except ValueError:
+        return None
+
+
+def _abort_connection(conn: Any, fired: "threading.Event", socks: List[Any]) -> None:
+    """Watchdog: force a blocked read or handshake to end when the overall deadline passes.
+
+    http.client drops conn.sock once a "Connection: close" response starts, so the sockets are tracked separately.
+    """
+    fired.set()
+    for sock in list(socks) + [getattr(conn, "sock", None), getattr(conn, "_raw_sock", None)]:
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except (OSError, ValueError):
+                pass
+
+
+def _raise_if_expired(fired: "threading.Event", deadline: float) -> None:
+    if fired.is_set() or time.monotonic() > deadline:
+        raise FetchFailed("timeout", "overall time budget exhausted")
+
+
 def _tls_info(sock: Any) -> Optional[Dict[str, Any]]:
     if isinstance(sock, ssl.SSLSocket):
         return {"version": sock.version(), "cipher": sock.cipher(), "cert": sock.getpeercert()}
@@ -192,9 +237,18 @@ def fetch(host: str, ips: Sequence[str], path: str, opener: Opener, *, timeout: 
         if time.monotonic() > deadline:
             raise FetchFailed("timeout", "overall time budget exhausted")
         conn = None
+        fired = threading.Event()
+        socks: List[Any] = []
+        timer: Optional[threading.Timer] = None
         try:
-            conn = opener(host, ip, 443, timeout)
+            conn = opener(host, ip, 443, max(0.05, min(timeout, deadline - time.monotonic())))
+            # A server that trickles bytes can keep a blocking read alive past every per-read timeout,
+            # so a watchdog shuts the socket down when the overall deadline passes.
+            timer = threading.Timer(max(0.0, deadline - time.monotonic()), _abort_connection, args=(conn, fired, socks))
+            timer.daemon = True
+            timer.start()
             conn.connect()  # connect first so TLS details can be read before the connection is closed
+            socks.append(conn.sock)
             tls = _tls_info(conn.sock)
             conn.request("GET", path, headers={
                 "User-Agent": USER_AGENT,
@@ -216,20 +270,28 @@ def fetch(host: str, ips: Sequence[str], path: str, opener: Opener, *, timeout: 
                     del body[max_bytes:]
                     truncated = True
                     break
+            if fired.is_set():
+                raise FetchFailed("timeout", "overall time budget exhausted")
             return Response(resp.status, list(resp.getheaders()), bytes(body), truncated, tls)
         except FetchFailed:
             raise
         except ssl.SSLCertVerificationError as exc:
+            _raise_if_expired(fired, deadline)
             raise FetchFailed("cert", "certificate verification failed: %s" % (exc.verify_message or "unknown reason"))
         except ssl.SSLError as exc:
+            _raise_if_expired(fired, deadline)
             raise FetchFailed("tls", "TLS handshake failed (%s)" % type(exc).__name__)
         except (socket.timeout, TimeoutError):
             last = FetchFailed("timeout", "timed out")
         except http.client.HTTPException as exc:
+            _raise_if_expired(fired, deadline)
             raise FetchFailed("http", "malformed HTTP response (%s)" % type(exc).__name__)
         except OSError as exc:
+            _raise_if_expired(fired, deadline)
             last = FetchFailed("connect", "could not connect (%s)" % type(exc).__name__)
         finally:
+            if timer is not None:
+                timer.cancel()
             if conn is not None:
                 try:
                     conn.close()
@@ -402,7 +464,9 @@ def _resource_findings(html: str, host: str, origin: str) -> List[Finding]:
         full = "https:" + url if url.startswith("//") else url
         if not re.match(r"https?://", full, re.I):
             continue
-        parts = urlsplit(full)
+        parts = _safe_split(full)
+        if parts is None:
+            continue
         if parts.scheme == "http":
             insecure.append(parts.hostname or "?")
         if parts.hostname and parts.hostname.lower() != host and not has_sri:
@@ -440,7 +504,8 @@ def analyze(resp: Response, host: str, origin: str, now: float) -> List[Finding]
     h = _headers_map(resp.headers)
     findings = _header_findings(h, origin) + analyze_tls(resp.tls, origin, now)
     if 300 <= resp.status < 400:
-        loc = urlsplit(" ".join(h.get("location", [""]))).hostname or "(relative)"
+        loc_parts = _safe_split(" ".join(h.get("location", [""])))
+        loc = (loc_parts.hostname if loc_parts else None) or "(relative)"
         findings.append(_f("web.redirect_not_followed", "info", "Page redirects to %s (not followed)" % loc, origin, "high",
                            "Only this response was assessed."))
     ctype = " ".join(h.get("content-type", [])).lower()
