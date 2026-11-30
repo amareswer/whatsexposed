@@ -11,13 +11,13 @@ from .models import Finding
 
 # Loose filter for key=value style values (reject obvious placeholders and non-secrets).
 PLACEHOLDER = re.compile(
-    r"(example|x{4,}|your[_\-]?|placeholder|changeme|<[^>\n]*>|\*{4,}|\.{3,}|dummy|sample|\$\{|\{\{)",
+    r"(example|x{4,}|your[_\-]?|placeholder|changeme|<[^>\n]{0,200}>|\*{4,}|\.{3,}|dummy|sample|\$\{|\{\{)",
     re.I,
 )
 # Strict filter for values that already match a known token format: only unmistakable placeholders,
 # because real tokens can contain short words such as "sample" or "your" by chance.
 PLACEHOLDER_STRICT = re.compile(
-    r"(example|x{6,}|placeholder|changeme|dummy|fake|invalid|redacted|<[^>\n]*>|\*{4,}|\.{3,}|\$\{|\{\{)", re.I
+    r"(example|x{6,}|placeholder|changeme|dummy|fake|invalid|redacted|<[^>\n]{0,200}>|\*{4,}|\.{3,}|\$\{|\{\{)", re.I
 )
 
 # (rule, provider, label, regex). Order matters: earlier patterns win overlapping spans.
@@ -106,12 +106,134 @@ ASSIGN_URL = re.compile(r"\b[a-z][a-z0-9+.\-]{1,15}://[^/\s:@'\"]{1,64}:(?P<val>
 # Authorization: Bearer TOKEN  (any file)
 ASSIGN_BEARER = re.compile(r"authorization[\"']?\s*[:=]\s*[\"']?bearer\s+(?P<val>[A-Za-z0-9._~+/=\-]{20,})", re.I)
 
-# Used to scrub free text (commands, labels, titles) before it is shown or stored.
+# A value that is ALREADY redacted by redact(): "abc…[redacted, 40 chars]". It must match exactly and end at a
+# delimiter, so neither the bare word "[redacted" nor a forged marker followed by more secret text switches scrubbing off.
+_MARK = r"[^\s\"'…]{0,6}…\[redacted, \d{1,6} chars\](?=[\s\"'),;\]}>]|$)"
+
+# Names that mark a value as secret when scrubbing free text. Wider than the detection list on purpose: this layer
+# only hides things, so a false positive costs a masked word and a miss leaks a secret.
+_SCRUB_KEYS = (r"(?:api[_\-]?key|apikey|secret|token|passw(?:or)?d|passphrase|pwd|pass|pw|auth|credential|cookie|"
+               r"session[_\-]?id|private[_\-]?key|access[_\-]?key)(?-i:(?![a-z]))")
+_MK = r"…\[redacted, \d{1,6} chars\]"
+_VAL = r"(?:" + _MK + r"|[^\s\"'])+"  # a value; an embedded marker does not end it
+_NAMEPART = r"[A-Za-z0-9_\-]{0,64}"
+_SECRET_FLAG = r"--?[A-Za-z0-9_\-]{0,24}(?:token|secret|passw(?:or)?d|passphrase|pwd|pass|api[_\-]?key|apikey|auth|credential|key|cookie)[A-Za-z0-9_\-]{0,12}"
+
+# Used to scrub free text (commands, labels, names, paths, titles) before it is shown or stored.
+_QUOTED = re.compile(
+    r"((?:" + _SECRET_FLAG + r"(?:=|[ \t]+)|" + _SCRUB_KEYS + _NAMEPART + r"[\"']?\s{0,20}[=:]\s{0,20}))"
+    r"(?:\"((?:[^\"\\\n]|\\.){1,500})\"|'([^'\\\n]{1,500})')", re.I)
 _GENERIC_ASSIGN = re.compile(
-    r"(" + _KEYWORDS + r"[A-Za-z0-9_\-]{0,64}[\"']?\s{0,20}[=:]\s{0,20}(?:[|>][+-]?\s{1,20})?)([\"']?)(?![^\s\"']*\[redacted)([^\s\"']{8,})", re.I
+    r"(" + _SCRUB_KEYS + _NAMEPART + r"[\"']?\s{0,20}[=:]\s{0,20})([\"']?)(?!" + _MARK + r")(" + _VAL + r")", re.I
 )
-_URL_CRED = re.compile(r"(://[^/\s:@]+:)(?![^@\s/]*\[redacted)([^@\s/]+)(@)")
-_BEARER = re.compile(r"(\bbearer\s+)(?![^\s]*\[redacted)([A-Za-z0-9._\-]{12,})", re.I)
+_HEADER = re.compile(
+    r"((?:set-)?cookie|x-[a-z\-]{0,30}(?:token|key|auth|secret)[a-z\-]{0,10}|(?:proxy-)?authorization)([\"']?[ \t]{0,5}:[ \t]{0,5}"
+    r"(?:(?:basic|digest|token)[ \t]+)?)(?![ \t])(?!" + _MARK + r")([^\n\"']{1,500})", re.I)
+_YAML_HEAD = re.compile(r"(" + _SCRUB_KEYS + _NAMEPART + r"[\"']?[ \t]{0,20}:[ \t]{0,20}[|>][+-]?[ \t]*\n)", re.I)
+_TOML_HEAD = re.compile(r"(" + _SCRUB_KEYS + _NAMEPART + r"\s{0,20}=\s{0,20})(\"\"\"|''')", re.I)
+_URL_CRED = re.compile(r"(://[^/\s:@]+:)(?!" + _MARK + r")([^@\s/]+)(@)")
+_BEARER = re.compile(r"(\bbearer\s+)(?!" + _MARK + r")(" + _VAL + r")", re.I)
+_FLAG_EQ = re.compile(r"(" + _SECRET_FLAG + r"=)([\"']?)(?!" + _MARK + r")(" + _VAL + r")", re.I)
+_FLAG_SP = re.compile(r"(" + _SECRET_FLAG + r"[ \t]+)([\"']?)(?!-)(?!" + _MARK + r")(" + _VAL + r")", re.I)
+# ?token=VALUE&sig=VALUE in URLs and command lines
+_QUERY = re.compile(
+    r"([?&;][A-Za-z0-9_.\-]{0,32}(?:token|secret|passw(?:or)?d|passphrase|pwd|pass|api[_\-]?key|apikey|auth|credential|key|sig|signature|session)"
+    r"[A-Za-z0-9_.\-]{0,16}=)(?!" + _MARK + r")((?:" + _MK + r"|[^&\s\"'#])+)", re.I
+)
+_PEM_HEADER = re.compile(r"-----BEGIN (?:[A-Z]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----")
+_RUN = re.compile(r"[A-Za-z0-9_+=\-]{16,}")
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def _random_looking(run: str) -> bool:
+    """Default-deny layer: a long token-like run that looks random is treated as a secret, whatever surrounds it.
+
+    Cannot catch a secret made only of ordinary words or of letters alone; that is a documented limit.
+    """
+    core = run.strip("-_=+")
+    if len(core) < 16 or _UUID.fullmatch(core):
+        return False
+    segs = [x for x in re.split(r"[-_]", core) if x]
+    if len(segs) >= 3 and sum(1 for x in segs if re.fullmatch(r"[a-z]{3,}", x)) >= 3:
+        return False  # kebab/snake-case identifier such as a package name
+    if re.fullmatch(r"[0-9a-fA-F]+", core):
+        return len(core) >= 32  # digest-sized hex (md5 and up)
+    lower, upper, digit = (bool(re.search(p, core)) for p in ("[a-z]", "[A-Z]", "[0-9]"))
+    ent = _entropy(core)
+    if lower and upper and digit and ent >= 3.3:
+        return True
+    if lower and digit and not upper and len(core) >= 20 and ent >= 3.5:
+        return True
+    if lower and upper and not digit and len(core) >= 20 and ent >= 4.1:
+        return True
+    return bool(digit and (lower or upper) and len(core) >= 24 and ent >= 3.8)
+
+
+def _redact_pem(text: str) -> str:
+    """Replace a whole private-key block (header, body and footer), however long, not just its header line."""
+    if "PRIVATE KEY" not in text:
+        return text
+    out: List[str] = []
+    pos = 0
+    for m in _PEM_HEADER.finditer(text):
+        if m.start() < pos:
+            continue
+        end = text.find("-----END", m.end())
+        if end == -1:
+            stop = len(text)  # no footer: everything after the header is key material
+        else:
+            close = text.find("-----", end + 8)
+            stop = close + 5 if close != -1 else len(text)
+        out.append(text[pos:m.start()])
+        out.append("[private key redacted, %d chars]" % (stop - m.start()))
+        pos = stop
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _redact_toml_blocks(text: str) -> str:
+    """password = \"\"\"...\"\"\" : the whole multi-line value, however long (an unterminated one runs to the end)."""
+    if '"""' not in text and "'''" not in text:
+        return text
+    out: List[str] = []
+    pos = 0
+    for m in _TOML_HEAD.finditer(text):
+        if m.start() < pos:
+            continue
+        close = text.find(m.group(2), m.end())
+        stop = len(text) if close == -1 else close
+        body = text[m.end():stop]
+        out.append(text[pos:m.end()])
+        out.append(body if re.fullmatch(r"[^\s\"'…]{0,6}" + _MK, body) else redact(body))
+        pos = stop
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _redact_yaml_blocks(text: str) -> str:
+    """password: |  followed by every indented (or blank) line, however many."""
+    if "|" not in text and ">" not in text:
+        return text
+    out: List[str] = []
+    pos = 0
+    n = len(text)
+    for m in _YAML_HEAD.finditer(text):
+        if m.start() < pos:
+            continue
+        end = m.end()
+        while end < n:
+            nl = text.find("\n", end)
+            line = text[end: n if nl == -1 else nl]
+            if line.strip() == "" or line[:1] in (" ", "\t"):
+                end = n if nl == -1 else nl + 1
+            else:
+                break
+        if end > m.end():
+            out.append(text[pos:m.end()])
+            out.append("  …[redacted block]\n")
+            pos = end
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def _relax(rx: "re.Pattern[str]") -> "re.Pattern[str]":
@@ -312,19 +434,28 @@ def scan_text(
     return findings
 
 
+def _sub_quoted(m: "re.Match[str]") -> str:
+    body, q = (m.group(2), '"') if m.group(2) is not None else (m.group(3), "'")
+    return m.group(1) + q + redact(body) + q
+
+
 def redact_text(text: str) -> str:
-    """Scrub credential-looking substrings from free text (commands, labels, titles)."""
+    """Scrub credential-looking substrings from free text (commands, labels, names, paths, titles).
+
+    This is a backstop, so it errs on the side of hiding too much: a harmless long identifier may be masked,
+    but a secret must not get through.
+    """
     text = _decode_unicode_escapes(text)
+    text = _redact_pem(text)
     for rx in _REDACT_PATTERNS:
         text = rx.sub(lambda m: redact(m.group(0)), text)
+    text = _redact_toml_blocks(text)
+    text = _redact_yaml_blocks(text)
+    text = _QUOTED.sub(_sub_quoted, text)
     text = _URL_CRED.sub(lambda m: m.group(1) + redact(m.group(2)) + m.group(3), text)
     text = _BEARER.sub(lambda m: m.group(1) + redact(m.group(2)), text)
-    text = _GENERIC_ASSIGN.sub(lambda m: m.group(1) + m.group(2) + redact(m.group(3)), text)
-    return text
-
-
-def redact_known(text: str) -> str:
-    """Redact only well-known token formats (used for file paths, where generic key=value scrubbing would be wrong)."""
-    for rx in _REDACT_PATTERNS:
-        text = rx.sub(lambda m: redact(m.group(0)), text)
-    return text
+    text = _HEADER.sub(lambda m: m.group(1) + m.group(2) + redact(m.group(3)), text)
+    for rx in (_FLAG_EQ, _FLAG_SP, _GENERIC_ASSIGN):
+        text = rx.sub(lambda m: m.group(1) + m.group(2) + redact(m.group(3)), text)
+    text = _QUERY.sub(lambda m: m.group(1) + redact(m.group(2)), text)
+    return _RUN.sub(lambda m: redact(m.group(0)) if _random_looking(m.group(0)) else m.group(0), text)

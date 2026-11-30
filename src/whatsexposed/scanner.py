@@ -17,8 +17,8 @@ from typing import Dict, Iterator, List, Optional, Tuple
 
 from . import catalog
 from .agentcfg import ANALYZERS
-from .credentials import fingerprint, redact_known, scan_text
-from .models import Finding, sev_rank
+from .credentials import fingerprint, scan_text
+from .models import Finding, clean_text, sev_rank
 
 MAX_BYTES = 1_000_000
 MAX_FILES = 200_000
@@ -47,7 +47,7 @@ class ScanResult:
 def _file_key(rel: str) -> str:
     """Key for res.files / the baseline. A name that held a token is shown redacted, plus a short hash of the real
     name so two different files can never collapse into one entry (that would hide drift in one of them)."""
-    shown = redact_known(rel)
+    shown = clean_text(rel)
     return shown if shown == rel else "%s#%s" % (shown, fingerprint(rel)[:8])
 
 
@@ -278,7 +278,7 @@ def _analyze(rel: str, text: str, st: os.stat_result, res: ScanResult) -> None:
     res.findings.extend(cred_findings)
     real_creds = [f for f in cred_findings if not f.context]
     for f in real_creds:
-        res.credentials.setdefault(f.fingerprint, {"path": redact_known(rel), "rule": f.rule, "provider": f.provider})
+        res.credentials.setdefault(f.fingerprint, {"path": clean_text(rel), "rule": f.rule, "provider": f.provider})
 
     for kind in kinds:
         analyzer = ANALYZERS.get(kind)
@@ -294,13 +294,13 @@ def _analyze(rel: str, text: str, st: os.stat_result, res: ScanResult) -> None:
             continue
         for f in found:
             if f.fingerprint:
-                res.credentials.setdefault(f.fingerprint, {"path": redact_known(rel), "rule": f.rule, "provider": f.provider})
+                res.credentials.setdefault(f.fingerprint, {"path": clean_text(rel), "rule": f.rule, "provider": f.provider})
         res.findings.extend(found)
         for key in ("hooks", "mcp", "tasks"):
             entry[key].update(facts[key])
 
     # The same secret can be reported twice (generic assignment + MCP-specific). Keep the more specific one.
-    rel_s = redact_known(rel)
+    rel_s = clean_text(rel)
     inline = {f.fingerprint for f in res.findings if f.rule == "mcp.inline_secret" and f.path == rel_s}
     if inline:
         res.findings[:] = [f for f in res.findings

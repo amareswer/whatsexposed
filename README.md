@@ -267,6 +267,14 @@ site on loopback inside the container; the code under test is never pointed at a
   Unicode in README/docs/source code (Trojan Source). The heuristics for labelled, URL and Bearer values require a letter
   and a digit and reject identifier-shaped values, so letters-only passwords and passphrases are missed on purpose.
 - Codex `config.toml` is parsed with a light text parser, not a full TOML parser.
+- Text taken from a scanned file (hook commands, MCP names, file names) is scrubbed with a deliberately aggressive
+  backstop before it is shown or saved: secret-named flags and query parameters, long random-looking strings and
+  private-key blocks are masked. It can hide a harmless long identifier or a git SHA, and it cannot recognise a short
+  secret that has no telltale name (for example `-p VALUE`), a secret made only of letters or words, one made of
+  punctuation, or one that sits in a URL path. Multi-line secrets are only masked when they follow a secret-named key.
+- Command rules look at most 1,000 characters between the parts of a pattern (for example `curl ... | sh`), so padding a
+  command with more than that between the parts can hide it from the rule. Scanning a hostile 1 MB file still finishes in
+  seconds, not hours.
 - Demand is unproven: no real users have run it yet.
 
 ## Roadmap ideas

@@ -5,7 +5,7 @@ from collections import Counter
 from typing import Dict, List
 
 from . import __version__
-from .models import SEVERITIES, Finding, sev_rank
+from .models import SEVERITIES, Finding, clean_text, sev_rank
 from .revoke import build_checklist
 from .scanner import ScanResult
 
@@ -51,7 +51,7 @@ def to_json(res: ScanResult, findings: List[Finding], min_sev: str = "info") -> 
         {
             "tool": "whatsexposed",
             "version": __version__,
-            "root": res.root,
+            "root": clean_text(res.root),
             "home_mode": res.home_mode,
             "files_scanned": res.scanned,
             "skipped": res.skipped,
@@ -68,7 +68,7 @@ def to_text(res: ScanResult, findings: List[Finding], min_sev: str = "info") -> 
     shown = _filter(findings, min_sev)
     lines = ["whatsexposed %s  (read-only, offline; secrets are never printed in full)" % __version__]
     mode = "known agent/credential locations only" if res.home_mode else "full tree walk"
-    lines.append("Root: %s [%s]" % (res.root, mode))
+    lines.append("Root: %s [%s]" % (clean_text(res.root), mode))
     skipped = ", ".join("%d %s" % (v, k) for k, v in res.skipped.items() if v)
     lines.append("Scanned %d files%s" % (res.scanned, " (skipped: %s)" % skipped if skipped else ""))
     lines.append(exposure_line(shown))

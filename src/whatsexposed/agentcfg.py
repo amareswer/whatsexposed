@@ -18,12 +18,35 @@ from .models import Finding, clean_text
 
 Facts = Dict[str, Dict[str, str]]  # {"hooks": {sha: label}, "mcp": {name: sha}, "tasks": {sha: label}}
 
+
+class _DownloadThenRun:
+    """curl/wget ... -o FILE (or > FILE) ... ; then chmod +x / bash / ./ / node / python, on one line.
+
+    Written as a linear scan rather than one regex with two lazy gaps, which was cubic on hostile input.
+    Only the first curl/wget on a line matters: a later one would imply the same match from the first.
+    """
+
+    _TOOL = re.compile(r"\b(?:curl|wget)\b", re.I)
+    _OUT = re.compile(r"-o\s{0,200}\S|-O|>\s{0,200}\S", re.I)
+    _RUN = re.compile(r"(?:&&|;)\s{0,200}(?:chmod\s+\+x\b|bash\b|sh\b|\./|node\b|python3?\b)", re.I)
+
+    def search(self, text: str) -> bool:
+        for line in text.split("\n"):
+            tool = self._TOOL.search(line)
+            if not tool:
+                continue
+            out = self._OUT.search(line, tool.end())
+            if out and self._RUN.search(line, out.end()):
+                return True
+        return False
+
+
 SUSPICIOUS = [
-    (re.compile(r"(curl|wget)\b[^|;&\n]*\|\s*(sudo\s+)?(ba|z|da)?sh\b", re.I), "downloads and pipes to a shell"),
+    (re.compile(r"(curl|wget)\b[^|;&\n]{0,1000}\|\s{0,20}(sudo\s{1,20})?(ba|z|da)?sh\b", re.I), "downloads and pipes to a shell"),
     (re.compile(r"base64\s+(-d|--decode|-D)", re.I), "decodes a base64 payload"),
     (re.compile(r"\beval\b\s*[\(\$\"'`]"), "uses eval"),
     (re.compile(r"/dev/tcp/|\bnc\s+-[a-z]*e|\bncat\b|\bsocat\b", re.I), "opens a raw network connection"),
-    (re.compile(r"powershell[^\n]*\s-(enc|encodedcommand)\b", re.I), "runs encoded PowerShell"),
+    (re.compile(r"powershell[^\n]{0,1000}\s-(enc|encodedcommand)\b", re.I), "runs encoded PowerShell"),
     (
         re.compile(
             r"(\.ssh/|\.aws/credentials|\.npmrc|\.pypirc|\.netrc|\.config/gh/|\.claude/\.credentials|\.codex/auth\.json|keychain|id_rsa|id_ed25519)",
@@ -31,15 +54,14 @@ SUSPICIOUS = [
         ),
         "reads credential files",
     ),
-    (re.compile(r"\b(curl|wget)\b[^\n]*\s(-d|--data|--data-binary|-F|--upload-file|-T)\b", re.I), "uploads data over HTTP"),
+    (re.compile(r"\b(curl|wget)\b[^\n]{0,1000}\s(-d|--data|--data-binary|-F|--upload-file|-T)\b", re.I), "uploads data over HTTP"),
     (re.compile(r"\b(python3?|node|perl|ruby)\s+-(c|e)\b", re.I), "runs inline interpreter code"),
     # bash -c "$(curl ...)", bash <(curl ...), source <(curl ...): the downloaded text is executed, not just captured
     (re.compile(r"(?:\b(?:ba|z|da)?sh\b(?:\s+-[a-z]+)*\s+|\bsource\s+|(?:^|\s)\.\s+)[\"']?(?:\$\(|<\()\s*(?:curl|wget)\b", re.I),
      "executes downloaded content"),
-    (re.compile(r"\bgit\s+clone\b[^\n]*(?:&&|;|\|\|)\s*\S*(?:\.sh|\.py|\.mjs|\.js|\bbash|\bsh|\bnode|\bpython3?)\b", re.I),
+    (re.compile(r"\bgit\s+clone\b[^\n]{0,1000}(?:&&|;|\|\|)\s{0,200}\S{0,200}(?:\.sh|\.py|\.mjs|\.js|\bbash|\bsh|\bnode|\bpython3?)\b", re.I),
      "clones a repository and runs code from it"),
-    (re.compile(r"\b(?:curl|wget)\b[^\n]*?(?:-o\s*\S+|-O\s*\S*|>\s*\S+)[^\n]*?(?:&&|;)\s*(?:chmod\s+\+x\b|bash\b|sh\b|\./|node\b|python3?\b)",
-                re.I), "downloads a file and runs it"),
+    (_DownloadThenRun(), "downloads a file and runs it"),
 ]
 _NETWORK = re.compile(r"\b(curl|wget|nc|ncat|socat|scp|sftp|ftp)\b|\bssh\s|https?://", re.I)
 
@@ -142,9 +164,16 @@ def _line_of(text: str, needle: str) -> int:
     return text.count("\n", 0, pos) + 1 if pos >= 0 else 0
 
 
+def _safe_key(name: str) -> str:
+    """A name for the baseline. If scrubbing changed it, add a short hash of the real name so two different names that
+    scrub to the same text can never collapse into one entry (that would hide a change in one of them)."""
+    shown = clean_text(name)
+    return shown if shown == name else "%s#%s" % (shown, fingerprint(name)[:8])
+
+
 def _short(s: str, n: int = 140) -> str:
     # Redact secrets and strip control characters before the text can reach output or a baseline file.
-    s = clean_text(s.replace("\n", " "))
+    s = clean_text(s[: max(4 * n, 400)]).replace("\n", " ")  # bounded work; scrub before folding newlines
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
@@ -458,7 +487,7 @@ def _mcp_from_mapping(servers: Any, rel: str, text: str, facts: Facts, tool: str
     for name, cfg in servers.items():
         if not isinstance(cfg, dict):
             continue
-        facts["mcp"][clean_text(str(name))] = _sha(json.dumps(cfg, sort_keys=True, default=str))
+        facts["mcp"][_safe_key(str(name))] = _sha(json.dumps(cfg, sort_keys=True, default=str))
         command = cfg.get("command") if isinstance(cfg.get("command"), str) else ""
         args = [a for a in _list(cfg.get("args")) if isinstance(a, str)]
         full = " ".join([command] + args).strip()
@@ -553,15 +582,37 @@ def analyze_mcp_json(text: str, rel: str) -> Tuple[List[Finding], Facts]:
                 sub = _new_facts()
                 found.extend(_mcp_from_mapping(pdata.get("mcpServers"), rel, text, sub, tool))
                 for sname, sha in sub["mcp"].items():
-                    facts["mcp"]["%s::%s" % (clean_text(str(pname)), sname)] = sha
+                    facts["mcp"]["%s::%s" % (_safe_key(str(pname)), _safe_key(sname))] = sha
     return found, facts
 
 
-_TOML_STR = re.compile(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'')
-
-
 def _toml_strings(s: str) -> List[str]:
-    return [a if a else b for a, b in _TOML_STR.findall(s)]
+    """Quoted strings on one line (raw text, escapes kept). Linear: a stray quote cannot cause quadratic rescanning."""
+    out: List[str] = []
+    i, n, misses = 0, len(s), 0
+    while i < n and misses < 50:
+        c = s[i]
+        if c == '"':
+            j = i + 1
+            while j < n and s[j] != '"':
+                j += 2 if s[j] == "\\" else 1
+            if j >= n:  # no closing quote: skip this quote, but give up after a few such misses
+                misses += 1
+                i += 1
+                continue
+            out.append(s[i + 1:j])
+            i = j + 1
+        elif c == "'":
+            j = s.find("'", i + 1)
+            if j == -1:
+                misses += 1
+                i += 1
+                continue
+            out.append(s[i + 1:j])
+            i = j + 1
+        else:
+            i += 1
+    return out
 
 
 def analyze_codex_toml(text: str, rel: str) -> Tuple[List[Finding], Facts]:
@@ -605,7 +656,7 @@ def analyze_codex_toml(text: str, rel: str) -> Tuple[List[Finding], Facts]:
             cfg["env"] = env
         found.extend(_mcp_from_mapping({name: cfg}, rel, text, facts, tool))
         # Fingerprint the whole table group (including nested env tables) so any change shows as drift.
-        facts["mcp"][clean_text(name)] = _sha("\n".join("%s=%s" % (k, "\n".join(v)) for k, v in sorted(parts.items())))
+        facts["mcp"][_safe_key(name)] = _sha("\n".join("%s=%s" % (k, "\n".join(v)) for k, v in sorted(parts.items())))
     return found, facts
 
 
