@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   unit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # pinned: setup-python has no Python 3.9 on newer images
     strategy:
       fail-fast: false
       matrix:
@@ -30,7 +30,7 @@ jobs:
 
   docker:
     # Same locked-down run the maintainer uses locally: no network, read-only, no capabilities.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # pinned: setup-python has no Python 3.9 on newer images
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
