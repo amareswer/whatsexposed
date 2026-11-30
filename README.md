@@ -30,15 +30,18 @@ not because they are the point.
 
 ## Install
 
-Needs Python 3.9 or newer and nothing else (no third-party packages, no network).
+Needs Python 3.9 or newer and nothing else to run (no third-party packages, no network). The commands below fetch it from
+GitHub, so installing needs `git` and a network connection.
 
 ```
 pipx install git+https://github.com/amareswer/whatsexposed     # recommended: isolated command
 pip install git+https://github.com/amareswer/whatsexposed      # or into your current environment
 git clone https://github.com/amareswer/whatsexposed && cd whatsexposed && pip install .   # or from a clone
+pip install https://github.com/amareswer/whatsexposed/archive/refs/heads/main.zip         # no git installed? use the zip
 ```
 
-After installing, the command is `whatsexposed` (`python -m whatsexposed` is equivalent). To try it without installing, run
+After installing, the command is `whatsexposed`. With `pip`, `python -m whatsexposed` is equivalent; with `pipx` use the
+`whatsexposed` command, because pipx keeps the package in its own environment. To try it without installing, run
 `PYTHONPATH=src python3 -m whatsexposed scan .` from a clone. It is not on PyPI yet.
 
 ## Quick start
