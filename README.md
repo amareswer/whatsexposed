@@ -6,7 +6,7 @@ A zero-dependency (Python standard library only), offline, read-only audit for d
 Recent npm and PyPI worms steal tokens from developer machines and then plant auto-running hooks so the theft
 survives removing the package. whatsexposed finds both halves and tells you the order to act in.
 
-![whatsexposed scanning a synthetic demo project: one critical hook, four high findings, secrets redacted](assets/demo.svg)
+![whatsexposed scanning a synthetic demo project: one critical hook, four high findings, secrets redacted](https://raw.githubusercontent.com/amareswer/whatsexposed/main/assets/demo.svg)
 
 *Real output on a synthetic project with fake tokens. Secrets are never printed in full.*
 
