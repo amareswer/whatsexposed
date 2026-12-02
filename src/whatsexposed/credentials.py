@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import math
 import re
 from typing import List, Tuple
@@ -43,6 +45,11 @@ PATTERNS = [
     ("cred.twilio_api_key", "twilio", "Twilio API key", re.compile(r"\bSK[0-9a-f]{32}\b")),
     ("cred.discord_bot", "discord", "Discord bot token",
      re.compile(r"\b[MNO][A-Za-z0-9_\-]{23,25}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{27,38}\b")),
+    # Supabase: the legacy service_role key is a JWT (filtered below: only role=service_role is a secret; the anon
+    # key is public by design). The newer secret key has the sb_secret_ prefix; sb_publishable_ is public.
+    ("cred.supabase_service_role", "supabase", "Supabase service_role key (JWT)",
+     re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{20,}")),
+    ("cred.supabase_secret_key", "supabase", "Supabase secret key", re.compile(r"\bsb_secret_[A-Za-z0-9_\-]{20,}")),
     (
         "cred.private_key",
         "private_key",
@@ -347,6 +354,18 @@ def _example_context(text: str, start: int, end: int) -> bool:
     return bool(_EXAMPLE_CTX.search(text[max(0, start - 30): start]))
 
 
+def _jwt_role_is_service_role(token: str) -> bool:
+    """True if the JWT payload (second segment) decodes to a JSON object with role == "service_role"."""
+    try:
+        seg = token.split(".")[1]
+        if len(seg) > 2000:
+            return False
+        payload = json.loads(base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)).decode("utf-8"))
+        return isinstance(payload, dict) and payload.get("role") == "service_role"
+    except Exception:
+        return False
+
+
 def _line_of(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
 
@@ -368,6 +387,8 @@ def scan_text(
                 continue
             if rule == "cred.private_key" and not _has_pem_body(text[m.end(): m.end() + 400]):
                 continue  # a header string in code (e.g. a PEM parser or a regex), not an actual key block
+            if rule == "cred.supabase_service_role" and not _jwt_role_is_service_role(m.group(0)):
+                continue  # an anon/other JWT is not a secret
             if rule == "cred.slack_token" and not re.search(r"\d{6,}", m.group(0)):
                 continue  # real Slack tokens carry long numeric ids; "xoxb-fake-invalid-123" does not
             if rule != "cred.private_key" and _example_context(text, m.start(), m.end()):

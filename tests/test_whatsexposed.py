@@ -765,6 +765,21 @@ class SecretFormatAndPermissionTests(Base):
                 found = by_rule(scan(d), rule)
                 self.assertEqual([f.provider for f in found], [provider], rule)
 
+    def test_supabase_service_role_jwt_and_secret_key(self):
+        import base64, json
+
+        def jwt(role):
+            enc = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).rstrip(b"=").decode()
+            return "%s.%s.%s" % (enc({"alg": "HS256", "typ": "JWT"}), enc({"iss": "supabase", "role": role}), T(43))
+
+        res = self.one(".env", "SUPABASE_SERVICE_ROLE_KEY=%s\nSUPABASE_ANON_KEY=%s\n" % (jwt("service_role"), jwt("anon")))
+        found = by_rule(res, "cred.supabase_service_role")
+        self.assertEqual([(f.provider, f.line) for f in found], [("supabase", 1)])  # service_role only, not anon
+        self.assertNotIn(jwt("service_role")[20:60], found[0].evidence)  # never printed in full
+        res = self.one("src/a.ts", 'const k = "sb_secret_%s";\nconst p = "sb_publishable_%s";\n' % (T(30), T(30)))
+        self.assertEqual([f.provider for f in by_rule(res, "cred.supabase_secret_key")], ["supabase"])
+        self.assertEqual(len(by_rule(res, "cred.supabase_secret_key")), 1)  # the publishable key is public
+
     def test_publishable_test_and_placeholder_keys_are_not_flagged(self):
         text = 'a = "sk_test_%s"\nb = "pk_live_%s"\nc = "SG.short.short"\nd = "sk_live_%s"\n' % (T(24), T(24), "x" * 30)
         self.assertEqual(res_cred(self.one("src/a.py", text)), [])

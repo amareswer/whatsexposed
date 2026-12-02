@@ -19,6 +19,7 @@ PROVIDERS = {
     "slack": ("Slack", "https://api.slack.com/apps (regenerate or revoke the token)"),
     "pypi": ("PyPI", "https://pypi.org/manage/account/token/"),
     "stripe": ("Stripe", "https://dashboard.stripe.com/apikeys (roll the key)"),
+    "supabase": ("Supabase", "https://supabase.com/dashboard/project/_/settings/api-keys (rotate the service_role / secret key)"),
     "sendgrid": ("SendGrid", "https://app.sendgrid.com/settings/api_keys"),
     "gitlab": ("GitLab", "https://gitlab.com/-/user_settings/personal_access_tokens"),
     "telegram": ("Telegram bot", "message @BotFather and use /revoke for the bot"),
