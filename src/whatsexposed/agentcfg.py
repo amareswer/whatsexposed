@@ -67,8 +67,10 @@ _NETWORK = re.compile(r"\b(curl|wget|nc|ncat|socat|scp|sftp|ftp)\b|\bssh\s|https
 
 # A hook/task that launches repo-local code or a package runner: how worm persistence usually looks.
 LAUNCHER = re.compile(
-    r"(^|[\s;&|(])(\./|\.\./|\$CLAUDE_PROJECT_DIR|\$\{CLAUDE_PROJECT_DIR\}|node\s|python3?\s|bash\s|sh\s|zsh\s|"
-    r"npx\s|bunx\s|uvx\s|pipx\s|deno\s|bun\s)",
+    r"(^|[\s;&|(])(\./|\.\./|\$CLAUDE_PROJECT_DIR|\$\{CLAUDE_PROJECT_DIR\}|\$GEMINI_PROJECT_DIR|\$\{GEMINI_PROJECT_DIR\}|"
+    r"\$\(git rev-parse --show-toplevel\)|node\s|python3?\s|bash\s|sh\s|zsh\s|"
+    r"npx\s|bunx\s|uvx\s|pipx\s|deno\s|bun\s)"
+    r"|(^|[\s;&|(])/(?:[\w.+-]+/)*(?:node|python3?|bash|sh|zsh|deno|bun)\s",
     re.I,
 )
 
@@ -622,17 +624,40 @@ def analyze_codex_toml(text: str, rel: str) -> Tuple[List[Finding], Facts]:
     tables: Dict[str, List[str]] = {}
     cur = None
     top: List[str] = []  # lines before the first table header: root keys such as notify
+    handlers: List[Tuple[str, List[str]]] = []  # [[hooks.<Event>.hooks]] blocks: (event, body lines)
+    seen_header, hook_body = False, None
     for line in text.splitlines():
-        if cur is None and not tables and not line.lstrip().startswith("["):
+        if not seen_header and not line.lstrip().startswith("["):
             top.append(line)
         m = re.match(r"^\s*\[\s*([^\[\]]+?)\s*\]\s*(#.*)?$", line)
+        hm = re.match(r"^\s*\[\[\s*hooks\.([^.\s\]]+)\.hooks\s*\]\]\s*(#.*)?$", line)
+        if m or line.lstrip().startswith("["):
+            seen_header = True
+            hook_body = None
         if m:
             cur = m.group(1).replace('"', "").replace("'", "")
             tables.setdefault(cur, [])
         elif re.match(r"^\s*\[\[", line):
             cur = None
+            if hm:
+                hook_body = []
+                handlers.append((hm.group(1).strip("\"'"), hook_body))
+        elif hook_body is not None:
+            hook_body.append(line)
         elif cur is not None:
             tables[cur].append(line)
+    for event, body in handlers:  # Codex hooks: command handlers run automatically (docs: learn.chatgpt.com/docs/hooks)
+        blob = "\n".join(body)
+        tm = re.search(r"^\s*type\s*=\s*(.+)$", blob, re.M)
+        if tm and (_toml_strings(tm.group(1)) or [""])[0] != "command":
+            continue  # mcp_tool handlers are not shell commands
+        for key in ("command", "command_windows", "commandWindows"):
+            cm = re.search(r"^\s*" + key + r"\s*=\s*(.+)$", blob, re.M)
+            cmd = (_toml_strings(cm.group(1)) or [""])[0] if cm else ""
+            if cmd.strip():
+                facts["hooks"][_sha("hook|%s|%s" % (event, cmd))] = "%s: %s" % (_short(event, 40), _short(cmd, 80))
+                found.append(_command_finding(cmd, "Codex hook (%s)" % _short(event, 40), rel, text, tool,
+                                              plain_rule="hook.auto_run"))
     nm = re.search(r"^\s*notify\s*=\s*\[(.*?)\]", "\n".join(top), re.M | re.S)
     if nm:  # argv array run by Codex after each agent turn (documented: user-level ~/.codex/config.toml only)
         cmd = " ".join(_toml_strings(nm.group(1)))
@@ -683,8 +708,10 @@ def _hook_commands(node: Any) -> List[str]:
     for item in _list(node):
         if not isinstance(item, dict):
             continue
-        if isinstance(item.get("command"), str) and item["command"].strip():
-            out.append(item["command"])
+        if item.get("type", "command") == "command":
+            for key in ("command", "command_windows", "commandWindows"):
+                if isinstance(item.get(key), str) and item[key].strip():
+                    out.append(item[key])
         out.extend(_hook_commands(item.get("hooks")))
     return out
 
@@ -709,6 +736,17 @@ def analyze_gemini_settings(text: str, rel: str) -> Tuple[List[Finding], Facts]:
     if not isinstance(data, dict):
         return [], facts  # the mcp_json analyzer already reports an unparseable file
     return _hooks_by_event(data.get("hooks"), rel, text, facts, "gemini", "Gemini CLI"), facts
+
+
+def analyze_codex_hooks_json(text: str, rel: str) -> Tuple[List[Finding], Facts]:
+    """Codex hooks.json: {"hooks": {"<Event>": [{"matcher": ..., "hooks": [{"type": "command", "command": ...}]}]}}
+    (docs: learn.chatgpt.com/docs/hooks). Codex only runs project hooks from trusted projects."""
+    tool = "codex"
+    facts = _new_facts()  # type: Facts
+    data = load_json(text)
+    if not isinstance(data, dict):
+        return [_unparseable(rel, tool)], facts
+    return _hooks_by_event(data.get("hooks"), rel, text, facts, tool, "Codex"), facts
 
 
 def analyze_cursor_hooks(text: str, rel: str) -> Tuple[List[Finding], Facts]:
@@ -826,6 +864,7 @@ ANALYZERS = {
     "codex_toml": analyze_codex_toml,
     "gemini_settings": analyze_gemini_settings,
     "cursor_hooks": analyze_cursor_hooks,
+    "codex_hooks_json": analyze_codex_hooks_json,
     "agent_instructions": analyze_instructions,
     "devcontainer": analyze_devcontainer,
     "envrc": analyze_envrc,
