@@ -60,6 +60,7 @@ HOME_PATHS = (
     ".claude/CLAUDE.md",
     ".claude.json",
     ".cursor/mcp.json",
+    ".cursor/hooks.json",
     ".codex/config.toml",
     ".codex/AGENTS.md",
     ".gemini/settings.json",
@@ -94,6 +95,10 @@ def classify(rel: str) -> List[str]:
         kinds.append("vscode_settings")
     if name in MCP_NAMES or (parent == ".gemini" and name == "settings.json"):
         kinds.append("mcp_json")
+    if parent == ".gemini" and name == "settings.json":
+        kinds.append("gemini_settings")
+    if parent == ".cursor" and name == "hooks.json":
+        kinds.append("cursor_hooks")
     if parent == ".codex" and name == "config.toml":
         kinds.append("codex_toml")
     if (name in INSTRUCTION_NAMES or (parent, grand) in INSTRUCTION_DIRS or parent == ".clinerules") \
