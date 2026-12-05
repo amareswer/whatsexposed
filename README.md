@@ -16,7 +16,7 @@ survives removing the package. whatsexposed finds both halves and tells you the 
    package-registry credentials, in tool credential stores *and* in source files, plus credential files that other
    users on the machine can read. Every report opens with an **Exposure line**:
    `Exposure: 2 credential(s) (anthropic 1, github 1) | 1 file(s) readable by other users | 1 auto-running entry`.
-2. **Anything that runs automatically.** Claude Code hooks, VS Code tasks set to run when a folder opens, MCP servers
+2. **Anything that runs automatically.** Claude Code, Gemini CLI and Cursor hooks, the Codex `notify` command, VS Code tasks set to run when a folder opens, MCP servers
    (unpinned `npx`, shell wrappers, credentials written into config), and invisible Unicode in agent instruction files.
 3. **An ordered response checklist.** If something that runs automatically looks dangerous: isolate the machine, revoke the
    exposed credentials from a clean device (with the revoke page for each provider), remove the auto-running entries, and
@@ -215,8 +215,8 @@ Exit code: `0` nothing at or above `--fail-on` (default `high`), `1` findings, `
 |---|---|
 | Credentials | Anthropic, OpenAI, GitHub, GitLab, npm, AWS, Google, Hugging Face, Slack (tokens and webhooks), PyPI, Stripe live, SendGrid, Supabase (service_role JWT and sb_secret_), Telegram and Discord bot, Azure storage, Vault and Twilio API keys; private keys; passwords inside URLs; `Authorization: Bearer` headers; labelled `password:` / `secret_key =` values in config-like files (YAML, TOML, JSON, Terraform, shell, `.env`) but not in source code |
 | Permissions | credential files, private keys (`~/.ssh/id_*`), `.pgpass`, `.git-credentials`, `.kube/config`, `.my.cnf`, Vault tokens and env files readable by other users (only when the file actually holds a credential) |
-| Auto-run | Claude Code hooks, `statusLine` and helper commands (`apiKeyHelper`, `awsCredentialExport`, ...), `enableAllProjectMcpServers`, bypassed permissions, the settings `env` block (API base-URL or proxy redirects, `LD_PRELOAD` / `NODE_OPTIONS` injection), VS Code tasks with `runOn: folderOpen` (OS overrides, dependencies, `.code-workspace`), dev container lifecycle commands, and malicious-looking lines in `.envrc` and husky / `.githooks` scripts |
-| MCP | servers without an exact pinned version, shell wrappers, malicious-looking launch commands, plain-HTTP or remote servers, credentials written into config (JSON and Codex TOML), unpinned container images, scripts or packages fetched from a URL or git |
+| Auto-run | Claude Code hooks, Gemini CLI hooks (`.gemini/settings.json`), Cursor hooks (`.cursor/hooks.json`), Codex `notify` (root of `config.toml`), `statusLine` and helper commands (`apiKeyHelper`, `awsCredentialExport`, ...), `enableAllProjectMcpServers`, bypassed permissions, the settings `env` block (API base-URL or proxy redirects, `LD_PRELOAD` / `NODE_OPTIONS` injection), VS Code tasks with `runOn: folderOpen` (OS overrides, dependencies, `.code-workspace`), dev container lifecycle commands, and malicious-looking lines in `.envrc` and husky / `.githooks` scripts |
+| MCP | servers without an exact pinned version, shell wrappers, malicious-looking launch commands, plain-HTTP or remote servers, credentials written into config (JSON and Codex TOML, including inline `env = { }` tables), unpinned container images, scripts or packages fetched from a URL or git |
 | Instructions | invisible Unicode in `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.clinerules`, Windsurf / Roo / Continue rules, `.github/instructions`, skills and commands (emoji sequences are not flagged) |
 | Drift | new or changed hooks, tasks, MCP servers, files and credentials versus a baseline |
 | Coverage gaps | skipped or unreadable agent configs, unreadable folders, truncated scans |
@@ -271,6 +271,7 @@ site on loopback inside the container; the code under test is never pointed at a
   Unicode in README/docs/source code (Trojan Source). The heuristics for labelled, URL and Bearer values require a letter
   and a digit and reject identifier-shaped values, so letters-only passwords and passphrases are missed on purpose.
 - Codex `config.toml` is parsed with a light text parser, not a full TOML parser.
+- Hook formats for Gemini CLI, Cursor and Codex `notify` follow each tool's documentation and are tested on fixtures, not on configs from real installs. Codex's newer `[[hooks.*]]` tables and hooks shipped by Gemini extensions are not detected yet.
 - Text taken from a scanned file (hook commands, MCP names, file names) is scrubbed with a deliberately aggressive
   backstop before it is shown or saved: secret-named flags and query parameters, long random-looking strings and
   private-key blocks are masked. It can hide a harmless long identifier or a git SHA, and it cannot recognise a short

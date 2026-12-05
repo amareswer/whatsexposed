@@ -621,7 +621,10 @@ def analyze_codex_toml(text: str, rel: str) -> Tuple[List[Finding], Facts]:
     facts, found = _new_facts(), []  # type: Facts, List[Finding]
     tables: Dict[str, List[str]] = {}
     cur = None
+    top: List[str] = []  # lines before the first table header: root keys such as notify
     for line in text.splitlines():
+        if cur is None and not tables and not line.lstrip().startswith("["):
+            top.append(line)
         m = re.match(r"^\s*\[\s*([^\[\]]+?)\s*\]\s*(#.*)?$", line)
         if m:
             cur = m.group(1).replace('"', "").replace("'", "")
@@ -630,6 +633,15 @@ def analyze_codex_toml(text: str, rel: str) -> Tuple[List[Finding], Facts]:
             cur = None
         elif cur is not None:
             tables[cur].append(line)
+    nm = re.search(r"^\s*notify\s*=\s*\[(.*?)\]", "\n".join(top), re.M | re.S)
+    if nm:  # argv array run by Codex after each agent turn (documented: user-level ~/.codex/config.toml only)
+        cmd = " ".join(_toml_strings(nm.group(1)))
+        if cmd.strip():
+            facts["hooks"][_sha("notify|" + cmd)] = "notify: " + _short(cmd, 80)
+            found.append(_command_finding(
+                cmd, "Codex notify", rel, text, tool, plain_rule="hook.auto_run",
+                detail="Codex runs this program after agent events, without a prompt. Codex documents notify as a "
+                       "user-level setting (~/.codex/config.toml), so one inside a project is unexpected."))
     servers: Dict[str, Dict[str, List[str]]] = {}
     for header, body in tables.items():
         if not header.startswith("mcp_servers."):
@@ -652,12 +664,61 @@ def analyze_codex_toml(text: str, rel: str) -> Tuple[List[Finding], Facts]:
             em = re.match(r"^\s*([A-Za-z0-9_\"']+)\s*=\s*(.+)$", line)
             if em and _toml_strings(em.group(2)):
                 env[em.group(1).strip("\"'")] = _toml_strings(em.group(2))[0]
+        im = re.search(r"^\s*env\s*=\s*\{(.*?)\}", main, re.M | re.S)  # inline table form
+        if im:
+            for km in re.finditer(r"([A-Za-z0-9_\"']+)\s*=\s*(\"(?:[^\"\\]|\\.)*\"|'[^']*')", im.group(1)):
+                env[km.group(1).strip("\"'")] = km.group(2)[1:-1]
         if env:
             cfg["env"] = env
         found.extend(_mcp_from_mapping({name: cfg}, rel, text, facts, tool))
         # Fingerprint the whole table group (including nested env tables) so any change shows as drift.
         facts["mcp"][_safe_key(name)] = _sha("\n".join("%s=%s" % (k, "\n".join(v)) for k, v in sorted(parts.items())))
     return found, facts
+
+
+# ---------------------------------------------------------------- Gemini CLI and Cursor hooks
+def _hook_commands(node: Any) -> List[str]:
+    """Commands in a hook entry: {"command": ...} or a Gemini-style group {"matcher": ..., "hooks": [{"command": ...}]}."""
+    out: List[str] = []
+    for item in _list(node):
+        if not isinstance(item, dict):
+            continue
+        if isinstance(item.get("command"), str) and item["command"].strip():
+            out.append(item["command"])
+        out.extend(_hook_commands(item.get("hooks")))
+    return out
+
+
+def _hooks_by_event(hooks: Any, rel: str, text: str, facts: Facts, tool: str, label: str) -> List[Finding]:
+    found: List[Finding] = []
+    if not isinstance(hooks, dict):
+        return found
+    for event, entries in hooks.items():
+        for cmd in _hook_commands(entries):
+            ev = _short(str(event), 40)
+            facts["hooks"][_sha(tool + "|" + str(event) + "|" + cmd)] = "%s: %s" % (ev, _short(cmd, 80))
+            found.append(_command_finding(cmd, "%s hook (%s)" % (label, ev), rel, text, tool, plain_rule="hook.auto_run"))
+    return found
+
+
+def analyze_gemini_settings(text: str, rel: str) -> Tuple[List[Finding], Facts]:
+    """Gemini CLI settings.json: hooks.<Event>[].hooks[].command (docs: geminicli.com/docs/hooks). MCP servers are
+    covered by the mcp_json analyzer."""
+    facts = _new_facts()  # type: Facts
+    data = load_json(text)
+    if not isinstance(data, dict):
+        return [], facts  # the mcp_json analyzer already reports an unparseable file
+    return _hooks_by_event(data.get("hooks"), rel, text, facts, "gemini", "Gemini CLI"), facts
+
+
+def analyze_cursor_hooks(text: str, rel: str) -> Tuple[List[Finding], Facts]:
+    """Cursor .cursor/hooks.json: {"version": 1, "hooks": {"<event>": [{"command": ...}]}} (docs: cursor.com/docs/hooks)."""
+    tool = "cursor"
+    facts = _new_facts()  # type: Facts
+    data = load_json(text)
+    if not isinstance(data, dict):
+        return [_unparseable(rel, tool)], facts
+    return _hooks_by_event(data.get("hooks"), rel, text, facts, tool, "Cursor"), facts
 
 
 # ---------------------------------------------------------------- dev containers, direnv, git hooks
@@ -763,6 +824,8 @@ ANALYZERS = {
     "vscode_settings": analyze_vscode_settings,
     "mcp_json": analyze_mcp_json,
     "codex_toml": analyze_codex_toml,
+    "gemini_settings": analyze_gemini_settings,
+    "cursor_hooks": analyze_cursor_hooks,
     "agent_instructions": analyze_instructions,
     "devcontainer": analyze_devcontainer,
     "envrc": analyze_envrc,
