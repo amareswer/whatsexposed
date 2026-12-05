@@ -197,6 +197,12 @@ class SafetyTests(Base):
         self.assertIn(".codex/auth.json", paths)
         self.assertNotIn("notes.txt", paths)
 
+    def test_home_mode_scans_home_dotenv_but_not_other_env_files(self):
+        make_tree(self.root, {".env": "ANTHROPIC_API_KEY=%s\n" % ANT, "proj/.env": "GH=%s\n" % GH}, modes={".env": 0o644})
+        res = scan(self.root, home_mode=True)
+        self.assertEqual({f.path for f in res.findings if f.rule.startswith(("cred.", "perm."))}, {".env"})
+        self.assertIn("perm.loose", rules(res))
+
 
 class BaselineTests(Base):
     def test_baseline_has_no_secrets_and_detects_drift(self):

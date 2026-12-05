@@ -55,6 +55,7 @@ INSTRUCTION_DIRS = {
 
 # Used by `scan --home`: only these known locations are read (no full home walk).
 HOME_PATHS = (
+    ".env",
     ".claude/settings.json",
     ".claude/settings.local.json",
     ".claude/CLAUDE.md",

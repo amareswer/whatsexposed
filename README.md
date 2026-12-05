@@ -49,7 +49,7 @@ Prefer to install from source? `pipx install git+https://github.com/amareswer/wh
 
 1. **Scan a project:** `whatsexposed scan ~/code/my-project`
 2. **Scan the known agent and credential locations on your own machine:** `whatsexposed scan --home`
-   (reads a fixed list of files such as `~/.claude/settings.json`, `~/.aws/credentials` and `~/.ssh/id_*`; it does not walk your whole home folder)
+   (reads a fixed list of files such as `~/.claude/settings.json`, `~/.env`, `~/.aws/credentials` and `~/.ssh/id_*`; it does not walk your whole home folder)
 3. **Read the top two lines.** `Exposure:` says how many credentials, loosely protected files and auto-running entries were found.
    If any are non-zero, follow the **response checklist** at the end of the report **in the order given**.
 4. **Save a baseline** once things are clean, and check for drift later:
