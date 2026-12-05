@@ -63,6 +63,7 @@ HOME_PATHS = (
     ".cursor/mcp.json",
     ".cursor/hooks.json",
     ".codex/config.toml",
+    ".codex/hooks.json",
     ".codex/AGENTS.md",
     ".gemini/settings.json",
     ".codeium/windsurf/mcp_config.json",
@@ -98,6 +99,8 @@ def classify(rel: str) -> List[str]:
         kinds.append("mcp_json")
     if parent == ".gemini" and name == "settings.json":
         kinds.append("gemini_settings")
+    if parent == ".codex" and name == "hooks.json":
+        kinds.append("codex_hooks_json")
     if parent == ".cursor" and name == "hooks.json":
         kinds.append("cursor_hooks")
     if parent == ".codex" and name == "config.toml":
