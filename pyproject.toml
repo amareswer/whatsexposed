@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "whatsexposed"
-version = "0.1.1"
+version = "0.1.2"
 description = "Zero-dependency, offline audit of credentials at rest and auto-running agent config, with an ordered response checklist"
 readme = "README.md"
 requires-python = ">=3.9"
