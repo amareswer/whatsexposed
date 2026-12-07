@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import Counter
 from typing import Dict, List
@@ -62,6 +63,56 @@ def to_json(res: ScanResult, findings: List[Finding], min_sev: str = "info") -> 
         },
         indent=2,
     )
+
+
+_SARIF_LEVEL = {"critical": "error", "high": "error", "medium": "warning", "low": "note", "info": "note"}
+# GitHub code scanning ranks alerts by this 0-10 score (critical > 9, high 7-8.9, medium 4-6.9, low < 4).
+_SARIF_SCORE = {"critical": "9.5", "high": "8.0", "medium": "5.5", "low": "3.0", "info": "1.0"}
+
+
+def to_sarif(res: ScanResult, findings: List[Finding], min_sev: str = "info") -> str:
+    """SARIF 2.1.0. Uses only already-redacted Finding text, so no secret reaches the file."""
+    shown = _filter(findings, min_sev)
+    rules: Dict[str, dict] = {}
+    results = []
+    for f in shown:
+        if f.rule not in rules:
+            rules[f.rule] = {
+                "id": f.rule,
+                "shortDescription": {"text": f.title},
+                "defaultConfiguration": {"level": _SARIF_LEVEL[f.severity]},
+                "properties": {"security-severity": _SARIF_SCORE[f.severity], "tags": ["security"]},
+            }
+        msg = f.title + (" " + f.detail if f.detail else "")
+        r: dict = {
+            "ruleId": f.rule,
+            "level": _SARIF_LEVEL[f.severity],
+            "message": {"text": msg},
+            # Stable across runs and line moves, so code scanning tracks the same alert instead of reopening it.
+            "partialFingerprints": {"whatsexposed/v1": hashlib.sha256(
+                "|".join((f.rule, f.path, f.fingerprint or f.evidence)).encode("utf-8", "replace")).hexdigest()[:32]},
+            "properties": {"severity": f.severity, "tool": f.tool, "provider": f.provider, "evidence": f.evidence},
+        }
+        if f.path:
+            loc: dict = {"artifactLocation": {"uri": f.path.replace("\\", "/")}}
+            if f.line > 0:
+                loc["region"] = {"startLine": f.line}
+            r["locations"] = [{"physicalLocation": loc}]
+        results.append(r)
+    doc = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {
+                "name": "whatsexposed", "version": __version__,
+                "informationUri": "https://github.com/amareswer/whatsexposed",
+                "rules": list(rules.values()),
+            }},
+            "invocations": [{"executionSuccessful": True}],
+            "results": results,
+        }],
+    }
+    return json.dumps(doc, indent=2)
 
 
 def to_text(res: ScanResult, findings: List[Finding], min_sev: str = "info") -> str:

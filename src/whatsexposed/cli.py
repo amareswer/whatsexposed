@@ -8,7 +8,7 @@ from typing import List, Optional
 from . import __version__
 from .baseline import diff, load_snapshot, make_snapshot, write_snapshot
 from .models import SEVERITIES, sev_rank
-from .report import to_json, to_text
+from .report import to_json, to_sarif, to_text
 from .scanner import scan
 
 
@@ -39,7 +39,9 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("scan", help="scan a directory (or --home) and print findings")
     s.add_argument("path", nargs="?", help="directory to scan")
     s.add_argument("--home", action="store_true", help="check only known agent/credential locations in your home folder")
-    s.add_argument("--json", action="store_true", help="machine-readable output")
+    fmt = s.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="machine-readable output")
+    fmt.add_argument("--sarif", action="store_true", help="SARIF 2.1.0 output (GitHub code scanning and other tools)")
     s.add_argument("--baseline", metavar="FILE", help="also report drift against a saved baseline")
     s.add_argument("--min-severity", choices=SEVERITIES, default="info", help="hide findings below this level")
     s.add_argument("--fail-on", choices=SEVERITIES, default="high",
@@ -112,7 +114,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         findings.sort(key=lambda f: (-sev_rank(f.severity), f.path, f.line))
 
-    out = to_json(res, findings, args.min_severity) if args.json else to_text(res, findings, args.min_severity)
+    if args.sarif:
+        out = to_sarif(res, findings, args.min_severity)
+    elif args.json:
+        out = to_json(res, findings, args.min_severity)
+    else:
+        out = to_text(res, findings, args.min_severity)
     sys.stdout.write(out)
     return 1 if any(sev_rank(f.severity) >= sev_rank(args.fail_on) for f in findings) else 0
 

@@ -55,6 +55,26 @@ Prefer to install from source? `pipx install git+https://github.com/amareswer/wh
 4. **Save a baseline** once things are clean, and check for drift later:
    `whatsexposed baseline ~/code/my-project --out baseline.json`, then `whatsexposed scan ~/code/my-project --baseline baseline.json`.
 
+## Use it in CI (GitHub Action and SARIF)
+
+```yaml
+permissions:
+  contents: read
+  security-events: write   # only needed to upload SARIF to code scanning
+steps:
+  - uses: actions/checkout@<sha>
+    with:
+      persist-credentials: false
+  - uses: amareswer/whatsexposed@<sha-or-tag>   # pin to a commit
+    with:
+      fail-on: high
+```
+
+The action runs the source shipped at the ref you pin: nothing is installed or downloaded when it runs. It writes
+`whatsexposed.sarif`, uploads it to code scanning (set `upload-sarif: false` if code scanning is not available for your repository),
+and puts the text report in the job summary. From the command line: `whatsexposed scan . --sarif > whatsexposed.sarif`.
+Formats, exit codes, the SARIF mapping and the JSON schema are in [docs/OUTPUT.md](docs/OUTPUT.md).
+
 ## Example output
 
 Real output on a synthetic "compromised" project (fake tokens):

@@ -1,0 +1,86 @@
+name: whatsexposed
+description: >-
+  Offline, read-only scan for credentials at rest and auto-running agent, npm and login configuration.
+  Runs from this action's own source (no install, no network), writes SARIF, and can upload it to GitHub code scanning.
+author: amareswer
+branding:
+  icon: shield
+  color: gray-dark
+
+inputs:
+  path:
+    description: Folder to scan, relative to the workspace.
+    default: "."
+  fail-on:
+    description: Fail the job at or above this severity (info, low, medium, high, critical).
+    default: high
+  min-severity:
+    description: Hide findings below this severity in the SARIF file and summary.
+    default: low
+  baseline:
+    description: Optional baseline file (from `whatsexposed baseline`) to also report drift against.
+    default: ""
+  upload-sarif:
+    description: >-
+      Upload the SARIF file to GitHub code scanning. Needs `security-events: write` on the job, and code scanning
+      must be available for the repository (public repositories, or private ones with GitHub Advanced Security).
+    default: "true"
+  sarif-file:
+    description: Where to write the SARIF file (relative to the workspace).
+    default: whatsexposed.sarif
+  category:
+    description: Code scanning category, so several scans in one workflow stay separate.
+    default: whatsexposed
+
+outputs:
+  sarif-file:
+    description: Path of the SARIF file that was written.
+    value: ${{ inputs.sarif-file }}
+  exit-code:
+    description: "whatsexposed exit code: 0 clean, 1 findings at or above fail-on, 2 error."
+    value: ${{ steps.scan.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - id: scan
+      shell: bash
+      # Inputs go through env, never into the script text, so a crafted input cannot inject shell.
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_MIN: ${{ inputs.min-severity }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_SARIF: ${{ inputs.sarif-file }}
+      run: |
+        set +e
+        args=(scan "$INPUT_PATH" --min-severity "$INPUT_MIN" --fail-on "$INPUT_FAIL_ON")
+        if [ -n "$INPUT_BASELINE" ]; then args+=(--baseline "$INPUT_BASELINE"); fi
+        export PYTHONPATH="$GITHUB_ACTION_PATH/src" PYTHONDONTWRITEBYTECODE=1
+        python3 -m whatsexposed "${args[@]}" --sarif > "$INPUT_SARIF"
+        code=$?
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        if [ "$code" -ge 2 ]; then
+          echo "::error::whatsexposed could not scan (exit $code)"
+          rm -f "$INPUT_SARIF"
+        fi
+        {
+          echo '### whatsexposed'
+          echo '```'
+          # Backticks are removed so text taken from a scanned file cannot close the code fence and inject markdown.
+          python3 -m whatsexposed "${args[@]}" 2>&1 | head -c 60000 | tr '`' "'"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit 0
+
+    - if: ${{ always() && inputs.upload-sarif == 'true' && steps.scan.outputs.exit-code != '' && steps.scan.outputs.exit-code != '2' }}
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+        category: ${{ inputs.category }}
+
+    - shell: bash
+      env:
+        CODE: ${{ steps.scan.outputs.exit-code }}
+      run: |
+        if [ "$CODE" != "0" ]; then exit "${CODE:-1}"; fi

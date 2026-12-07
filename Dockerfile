@@ -12,6 +12,7 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 COPY tests ./tests
 COPY scripts ./scripts
+COPY docs ./docs
 USER runner
 
 CMD ["python", "-m", "unittest", "discover", "-s", "tests", "-v"]
