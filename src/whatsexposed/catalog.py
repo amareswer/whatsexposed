@@ -53,9 +53,12 @@ INSTRUCTION_DIRS = {
     ("instructions", ".github"), ("commands", ".claude"), ("agents", ".claude"),
 }
 
+SHELL_RC_NAMES = {".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile", ".bash_login", ".profile"}
+
 # Used by `scan --home`: only these known locations are read (no full home walk).
 HOME_PATHS = (
     ".env",
+    ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile", ".bash_login", ".profile",
     ".claude/settings.json",
     ".claude/settings.local.json",
     ".claude/CLAUDE.md",
@@ -79,6 +82,9 @@ HOME_GLOBS = (
     ".claude/agents/*.md",
     ".claude/skills/*/SKILL.md",
     ".codex/skills/*/SKILL.md",
+    "Library/LaunchAgents/*.plist",
+    ".config/autostart/*.desktop",
+    ".config/systemd/user/*.service",
 )
 
 
@@ -99,6 +105,16 @@ def classify(rel: str) -> List[str]:
         kinds.append("mcp_json")
     if parent == ".gemini" and name == "settings.json":
         kinds.append("gemini_settings")
+    if name in SHELL_RC_NAMES:
+        kinds.append("shell_rc")
+    if parent == "launchagents" and name.endswith(".plist"):
+        kinds.append("launch_agent")
+    if parent == "autostart" and name.endswith(".desktop"):
+        kinds.append("autostart")
+    if parent == "user" and grand == "systemd" and name.endswith(".service"):
+        kinds.append("systemd_user")
+    if name == "package.json":
+        kinds.append("package_json")
     if parent == ".codex" and name == "hooks.json":
         kinds.append("codex_hooks_json")
     if parent == ".cursor" and name == "hooks.json":

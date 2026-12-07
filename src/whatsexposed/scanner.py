@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import plistlib
 import re
 import stat
 from dataclasses import dataclass, field
@@ -190,6 +191,11 @@ def _read(path: Path, rel: str, res: ScanResult) -> Optional[Tuple[str, os.stat_
         if f:
             res.findings.append(f)
         return None
+    if data.startswith(b"bplist00") and rel.lower().endswith(".plist"):  # binary plist: readable, so convert, do not skip
+        try:
+            data = plistlib.dumps(plistlib.loads(data), fmt=plistlib.FMT_XML)
+        except Exception:
+            pass
     if b"\0" in data[:4096]:
         res.skipped["binary"] += 1
         f = _skip_finding(rel, "binary content")

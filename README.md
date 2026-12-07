@@ -16,7 +16,7 @@ survives removing the package. whatsexposed finds both halves and tells you the 
    package-registry credentials, in tool credential stores *and* in source files, plus credential files that other
    users on the machine can read. Every report opens with an **Exposure line**:
    `Exposure: 2 credential(s) (anthropic 1, github 1) | 1 file(s) readable by other users | 1 auto-running entry`.
-2. **Anything that runs automatically.** Claude Code, Gemini CLI and Cursor hooks, the Codex `notify` command and hooks, VS Code tasks set to run when a folder opens, MCP servers
+2. **Anything that runs automatically.** npm install scripts, Claude Code, Gemini CLI and Cursor hooks, the Codex `notify` command and hooks, VS Code tasks set to run when a folder opens, MCP servers
    (unpinned `npx`, shell wrappers, credentials written into config), and invisible Unicode in agent instruction files.
 3. **An ordered response checklist.** If something that runs automatically looks dangerous: isolate the machine, revoke the
    exposed credentials from a clean device (with the revoke page for each provider), remove the auto-running entries, and
@@ -49,7 +49,7 @@ Prefer to install from source? `pipx install git+https://github.com/amareswer/wh
 
 1. **Scan a project:** `whatsexposed scan ~/code/my-project`
 2. **Scan the known agent and credential locations on your own machine:** `whatsexposed scan --home`
-   (reads a fixed list of files such as `~/.claude/settings.json`, `~/.env`, `~/.aws/credentials` and `~/.ssh/id_*`; it does not walk your whole home folder)
+   (reads a fixed list of files such as `~/.claude/settings.json`, `~/.env`, `~/.zshrc`, `~/.aws/credentials` and `~/.ssh/id_*`, plus `~/Library/LaunchAgents/*.plist`; it does not walk your whole home folder)
 3. **Read the top two lines.** `Exposure:` says how many credentials, loosely protected files and auto-running entries were found.
    If any are non-zero, follow the **response checklist** at the end of the report **in the order given**.
 4. **Save a baseline** once things are clean, and check for drift later:
@@ -215,7 +215,7 @@ Exit code: `0` nothing at or above `--fail-on` (default `high`), `1` findings, `
 |---|---|
 | Credentials | Anthropic, OpenAI, GitHub, GitLab, npm, AWS, Google, Hugging Face, Slack (tokens and webhooks), PyPI, Stripe live, SendGrid, Supabase (service_role JWT and sb_secret_), Telegram and Discord bot, Azure storage, Vault and Twilio API keys; private keys; passwords inside URLs; `Authorization: Bearer` headers; labelled `password:` / `secret_key =` values in config-like files (YAML, TOML, JSON, Terraform, shell, `.env`) but not in source code |
 | Permissions | credential files, private keys (`~/.ssh/id_*`), `.pgpass`, `.git-credentials`, `.kube/config`, `.my.cnf`, Vault tokens and env files readable by other users (only when the file actually holds a credential) |
-| Auto-run | Claude Code hooks, Gemini CLI hooks (`.gemini/settings.json`), Cursor hooks (`.cursor/hooks.json`), Codex `notify` and hooks (`[[hooks.*]]` in `config.toml`, `.codex/hooks.json`), `statusLine` and helper commands (`apiKeyHelper`, `awsCredentialExport`, ...), `enableAllProjectMcpServers`, bypassed permissions, the settings `env` block (API base-URL or proxy redirects, `LD_PRELOAD` / `NODE_OPTIONS` injection), VS Code tasks with `runOn: folderOpen` (OS overrides, dependencies, `.code-workspace`), dev container lifecycle commands, and malicious-looking lines in `.envrc` and husky / `.githooks` scripts |
+| Auto-run | login persistence (only with `--home`, or when such files are inside the scanned folder): malicious-looking lines in shell startup files (`~/.zshrc`, `~/.bashrc`, `~/.profile`, ...), macOS LaunchAgents (`~/Library/LaunchAgents`, binary plists included), XDG autostart and systemd user services; malicious is critical, a program started from a temp, Downloads or shared folder is high, ordinary entries are quiet but a new one shows as drift; npm install-time scripts in `package.json` (`preinstall` / `install` / `postinstall` / `prepare`: malicious-looking is critical, local code medium, package runners low, routine tooling quiet; `node_modules` is not scanned), Claude Code hooks, Gemini CLI hooks (`.gemini/settings.json`), Cursor hooks (`.cursor/hooks.json`), Codex `notify` and hooks (`[[hooks.*]]` in `config.toml`, `.codex/hooks.json`), `statusLine` and helper commands (`apiKeyHelper`, `awsCredentialExport`, ...), `enableAllProjectMcpServers`, bypassed permissions, the settings `env` block (API base-URL or proxy redirects, `LD_PRELOAD` / `NODE_OPTIONS` injection), VS Code tasks with `runOn: folderOpen` (OS overrides, dependencies, `.code-workspace`), dev container lifecycle commands, and malicious-looking lines in `.envrc` and husky / `.githooks` scripts |
 | MCP | servers without an exact pinned version, shell wrappers, malicious-looking launch commands, plain-HTTP or remote servers, credentials written into config (JSON and Codex TOML, including inline `env = { }` tables), unpinned container images, scripts or packages fetched from a URL or git |
 | Instructions | invisible Unicode in `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.clinerules`, Windsurf / Roo / Continue rules, `.github/instructions`, skills and commands (emoji sequences are not flagged) |
 | Drift | new or changed hooks, tasks, MCP servers, files and credentials versus a baseline |
@@ -270,6 +270,7 @@ site on loopback inside the container; the code under test is never pointed at a
   Still not covered: JWTs, split-string secrets, labelled passwords in source code, npm lifecycle scripts, and hidden
   Unicode in README/docs/source code (Trojan Source). The heuristics for labelled, URL and Bearer values require a letter
   and a digit and reject identifier-shaped values, so letters-only passwords and passphrases are missed on purpose.
+- Login-persistence checks are conservative on purpose: `eval` and inline `python -c` / `node -e` alone are not flagged in startup files (they are routine there), cron jobs, Python `.pth` files and system-wide (root) launch daemons are not read, and they have not been tested against real machines.
 - Codex `config.toml` is parsed with a light text parser, not a full TOML parser.
 - Hook formats for Gemini CLI, Cursor and Codex (`notify`, hooks) follow each tool's documentation and are tested on fixtures, not on configs from real installs. Hooks shipped by Gemini extensions and Codex managed (`requirements.toml`) hooks are not detected yet.
 - Text taken from a scanned file (hook commands, MCP names, file names) is scrubbed with a deliberately aggressive

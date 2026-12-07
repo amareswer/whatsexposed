@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import plistlib
 import posixpath
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -701,6 +702,138 @@ def analyze_codex_toml(text: str, rel: str) -> Tuple[List[Finding], Facts]:
     return found, facts
 
 
+# ---------------------------------------------------------------- npm install-time scripts
+# Scripts npm runs by itself on `npm install` in this project. (prepublish* and pack scripts run for maintainers, not installers.)
+_NPM_INSTALL_SCRIPTS = ("preinstall", "install", "postinstall", "prepare")
+# Local code: a path run as a command (`./x.sh`, not the `../server` in `cd ../server`) or an interpreter given a file.
+_LOCAL_CODE = re.compile(r"((^|[;&|(])\s*(\./|\.\./)|(^|[\s;&|(])(node|python3?|bash|sh|zsh|deno|bun)\s+\S)", re.I)
+_PKG_RUNNER = re.compile(r"(^|[\s;&|(])(npx|bunx|pnpx|uvx|pipx)\s+(?:-\S+\s+)*([^\s]+)", re.I)
+# Routine install-time guards and hook installers: quiet even though npx fetches them.
+_BENIGN_RUNNERS = ("only-allow", "husky", "lefthook", "simple-git-hooks", "patch-package", "is-ci", "nx")
+
+
+def analyze_package_json(text: str, rel: str) -> Tuple[List[Finding], Facts]:
+    """npm lifecycle scripts that run on install: the way npm worms persist and spread. Only malicious-looking commands
+    (critical) and commands that run local code (medium) or a package runner (low) are reported; routine tooling such as
+    `husky install` or `node-gyp rebuild` is quiet. Every install-time script is recorded so a NEW one shows as drift."""
+    tool = "npm"
+    facts, found = _new_facts(), []  # type: Facts, List[Finding]
+    data = load_json(text)
+    if not isinstance(data, dict):
+        return [], facts  # a package.json that does not parse is npm's problem, not a finding
+    scripts = data.get("scripts")
+    if not isinstance(scripts, dict):
+        return found, facts
+    for key in _NPM_INSTALL_SCRIPTS:
+        cmd = scripts.get(key)
+        if not isinstance(cmd, str) or not cmd.strip():
+            continue
+        facts["hooks"][_sha("npm|%s|%s" % (key, cmd))] = "npm %s: %s" % (key, _short(cmd, 80))
+        why = suspicious_reasons(cmd)
+        runner = _PKG_RUNNER.search(cmd)
+        if why == ["runs inline interpreter code"]:  # `node -e "console.log(...)"` banners are common in install scripts
+            rule, sev, extra = "hook.launcher", "medium", "; runs inline interpreter code"
+        elif why:
+            rule, sev, extra = "hook.suspicious", "critical", "; looks malicious: " + ", ".join(why)
+        elif _LOCAL_CODE.search(cmd):
+            rule, sev, extra = "hook.launcher", "medium", ""
+        elif runner and runner.group(3).lstrip("@").split("@")[0].split("/")[-1] not in _BENIGN_RUNNERS:
+            rule, sev, extra = "hook.launcher", "low", ""
+        else:
+            continue
+        found.append(Finding(
+            rule=rule, severity=sev, title="npm %s script runs a command on install%s" % (key, extra), path=rel,
+            line=_line_of(text, '"%s"' % key),
+            detail="Runs automatically when anyone runs npm install in this project. Install-time scripts are how npm worms spread.",
+            evidence=_short(cmd), tool=tool))
+    return found, facts
+
+
+# ---------------------------------------------------------------- login persistence: shell startup, launchd, autostart, systemd
+# `eval "$(pyenv init -)"` and `python3 -c ...` are routine in startup files, so these two reasons alone never count there.
+_ROUTINE_STARTUP_REASONS = {"uses eval", "runs inline interpreter code"}
+_TEMP_LOCATION = re.compile(r"(^|[\s=\"'])(/private)?/(tmp|var/tmp)/|/Users/Shared/|/Downloads/|~/Downloads/|/dev/shm/", re.I)
+_EXEC_PREFIX = re.compile(r"^[-@+!:]+")
+
+
+def _startup_reasons(cmd: str) -> List[str]:
+    return [r for r in suspicious_reasons(cmd) if r not in _ROUTINE_STARTUP_REASONS]
+
+
+def _startup_findings(cmd: str, what: str, rel: str, text: str, tool: str, facts: Facts, key: str, rule_prefix: str) -> List[Finding]:
+    facts["hooks"][_sha("%s|%s|%s" % (tool, key, cmd))] = "%s: %s" % (_short(what, 40), _short(cmd, 80))
+    why = _startup_reasons(cmd)
+    if why:
+        return [Finding("hook.suspicious", "critical", "%s runs a command automatically; looks malicious: %s" % (what, ", ".join(why)),
+                        rel, line=_line_of(text, cmd[:60]), evidence=_short(cmd), tool=tool,
+                        detail="Runs by itself when you log in or open a terminal, so it survives removing the package that planted it.")]
+    if _TEMP_LOCATION.search(cmd):
+        return [Finding("hook.launcher", "high", "%s starts a program from a temporary or shared location" % what, rel,
+                        line=_line_of(text, cmd[:60]), evidence=_short(cmd), tool=tool,
+                        detail="Legitimate login items live in an app or system folder, not in a temp, Downloads or shared folder.")]
+    return []
+
+
+def analyze_shell_rc(text: str, rel: str) -> Tuple[List[Finding], Facts]:
+    """Shell startup files run on every terminal: only malicious-looking lines are reported (like .envrc)."""
+    facts, found = _new_facts(), []  # type: Facts, List[Finding]
+    for i, line in enumerate(text.splitlines(), 1):
+        st = line.strip()
+        if not st or st.startswith("#"):
+            continue
+        why = _startup_reasons(st)
+        if why:
+            facts["hooks"][_sha("shell-rc|" + st)] = "shell startup: " + _short(st, 80)
+            found.append(Finding("hook.suspicious", "critical",
+                                 "A shell startup line looks malicious (runs every time you open a terminal): " + ", ".join(why),
+                                 rel, line=i, evidence=_short(st), tool="shell",
+                                 detail="Runs automatically with your user rights and survives removing the package that planted it."))
+    return found, facts
+
+
+def analyze_launch_agent(text: str, rel: str) -> Tuple[List[Finding], Facts]:
+    """macOS launchd user agent (~/Library/LaunchAgents/*.plist). Every agent is recorded so a NEW one shows as drift."""
+    tool = "launchd"
+    facts = _new_facts()  # type: Facts
+    try:
+        data = plistlib.loads(text.encode("utf-8", errors="replace"))
+    except Exception:
+        return [_unparseable(rel, tool)], facts
+    if not isinstance(data, dict):
+        return [], facts
+    args = data.get("ProgramArguments")
+    parts = [str(a) for a in args] if isinstance(args, list) else []
+    if not parts and isinstance(data.get("Program"), str):
+        parts = [data["Program"]]
+    cmd = " ".join(parts)
+    if not cmd.strip():
+        return [], facts
+    label = _safe_key(str(data.get("Label") or rel))
+    return _startup_findings(cmd, "Launch agent %s" % _short(label, 50), rel, text, tool, facts, label, "launchd"), facts
+
+
+def _exec_lines(text: str, keys: Tuple[str, ...]) -> List[str]:
+    out = []
+    for line in text.splitlines():
+        k, sep, v = line.strip().partition("=")
+        if sep and k.strip() in keys and v.strip():
+            out.append(_EXEC_PREFIX.sub("", v.strip()))
+    return out
+
+
+def _exec_analyzer(tool: str, what: str, keys: Tuple[str, ...]):
+    def analyze(text: str, rel: str) -> Tuple[List[Finding], Facts]:
+        facts, found = _new_facts(), []  # type: Facts, List[Finding]
+        for cmd in _exec_lines(text, keys):
+            found.extend(_startup_findings(cmd, what, rel, text, tool, facts, rel, tool))
+        return found, facts
+    return analyze
+
+
+analyze_autostart = _exec_analyzer("autostart", "Autostart entry", ("Exec",))
+analyze_systemd_user = _exec_analyzer("systemd", "systemd user service", ("ExecStart", "ExecStartPre", "ExecStartPost"))
+
+
 # ---------------------------------------------------------------- Gemini CLI and Cursor hooks
 def _hook_commands(node: Any) -> List[str]:
     """Commands in a hook entry: {"command": ...} or a Gemini-style group {"matcher": ..., "hooks": [{"command": ...}]}."""
@@ -864,6 +997,11 @@ ANALYZERS = {
     "codex_toml": analyze_codex_toml,
     "gemini_settings": analyze_gemini_settings,
     "cursor_hooks": analyze_cursor_hooks,
+    "package_json": analyze_package_json,
+    "shell_rc": analyze_shell_rc,
+    "launch_agent": analyze_launch_agent,
+    "autostart": analyze_autostart,
+    "systemd_user": analyze_systemd_user,
     "codex_hooks_json": analyze_codex_hooks_json,
     "agent_instructions": analyze_instructions,
     "devcontainer": analyze_devcontainer,
