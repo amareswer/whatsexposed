@@ -8,7 +8,8 @@ from typing import List, Optional
 from . import __version__
 from .baseline import diff, load_snapshot, make_snapshot, write_snapshot
 from .models import SEVERITIES, sev_rank
-from .report import to_json, to_sarif, to_text
+from .allowlist import apply_allowlist, load_allowlist
+from .report import coverage, to_json, to_sarif, to_text
 from .scanner import scan
 
 
@@ -43,6 +44,10 @@ def build_parser() -> argparse.ArgumentParser:
     fmt.add_argument("--json", action="store_true", help="machine-readable output")
     fmt.add_argument("--sarif", action="store_true", help="SARIF 2.1.0 output (GitHub code scanning and other tools)")
     s.add_argument("--baseline", metavar="FILE", help="also report drift against a saved baseline")
+    s.add_argument("--require-complete", action="store_true",
+                   help="also exit 1 when relevant files could not be inspected (an incomplete scan is not a clean scan)")
+    s.add_argument("--allowlist", metavar="FILE",
+                   help="JSON file of reviewed fixtures to accept, by credential fingerprint and reason (see docs/OUTPUT.md)")
     s.add_argument("--min-severity", choices=SEVERITIES, default="info", help="hide findings below this level")
     s.add_argument("--fail-on", choices=SEVERITIES, default="high",
                    help="exit 1 if a finding at or above this level exists (default: high)")
@@ -109,11 +114,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.baseline:
         try:
             findings.extend(diff(load_snapshot(args.baseline), res))
-        except (OSError, ValueError) as exc:
-            print("error: cannot use baseline: %s" % exc, file=sys.stderr)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+            print("error: cannot use baseline: %s" % (exc if isinstance(exc, (OSError, ValueError)) else "malformed baseline file"),
+                  file=sys.stderr)
             return 2
         findings.sort(key=lambda f: (-sev_rank(f.severity), f.path, f.line))
 
+    if args.allowlist:
+        try:
+            apply_allowlist(findings, load_allowlist(args.allowlist))
+        except (OSError, ValueError) as exc:
+            print("error: cannot use allowlist: %s" % exc, file=sys.stderr)
+            return 2
     if args.sarif:
         out = to_sarif(res, findings, args.min_severity)
     elif args.json:
@@ -121,6 +133,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         out = to_text(res, findings, args.min_severity)
     sys.stdout.write(out)
+    if args.require_complete and not coverage(findings)["complete"]:
+        return 1
     return 1 if any(sev_rank(f.severity) >= sev_rank(args.fail_on) for f in findings) else 0
 
 

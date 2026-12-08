@@ -11,11 +11,15 @@ permissions:
 
 jobs:
   unit:
-    runs-on: ubuntu-24.04  # pinned: setup-python has no Python 3.9 on newer images
+    runs-on: ${{ matrix.os }}  # Linux is pinned: setup-python has no Python 3.9 on newer images
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-24.04]
         python: ["3.9", "3.12", "3.13"]
+        include:
+          - os: macos-latest   # macOS-specific detectors (LaunchAgents, binary plists) must run on macOS too
+            python: "3.12"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -53,6 +53,10 @@ INSTRUCTION_DIRS = {
     ("instructions", ".github"), ("commands", ".claude"), ("agents", ".claude"),
 }
 
+# Directories whose contents are agent, editor or hook configuration. A symlink in their place is reported, not followed.
+CONFIG_DIRS = {".claude", ".cursor", ".codex", ".gemini", ".vscode", ".devcontainer", ".husky", ".githooks",
+               ".windsurf", ".continue", ".roo", ".clinerules"}
+
 SHELL_RC_NAMES = {".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile", ".bash_login", ".profile"}
 
 # Used by `scan --home`: only these known locations are read (no full home walk).

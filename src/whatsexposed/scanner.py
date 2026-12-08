@@ -95,6 +95,12 @@ def _iter_tree(root: Path, res: ScanResult) -> Iterator[Tuple[Path, str]]:
                 continue
             if os.path.islink(full):
                 res.skipped["symlink"] += 1
+                if d.lower() in catalog.CONFIG_DIRS:  # a config folder that is a link is not inspected: say so
+                    res.findings.append(Finding(
+                        "scan.config_skipped", "high",
+                        "Agent/editor config directory is a symbolic link, so its contents were NOT analyzed",
+                        os.path.relpath(full, str(root)).replace(os.sep, "/"),
+                        detail="An attacker can hide persistence behind a link. Inspect the target by hand, or scan it directly."))
                 continue
             kept.append(d)
         for f in sorted(filenames):
@@ -264,17 +270,22 @@ def _analyze(rel: str, text: str, st: os.stat_result, res: ScanResult) -> None:
         netrc=rel.lower().endswith(".netrc"),
         pgpass=rel.lower().endswith(".pgpass"),
     )
-    # Demote credential findings that sit in test/fixture code. They are still reported (a real key pasted into a
-    # test is still a leak) but at most "medium", and they stay out of the exposure count, baseline and revoke list.
+    # Demoted to "medium" (and kept out of the exposure count, baseline and revoke list) in test/fixture code: weak guessed
+    # rules (labelled assignments, URL passwords, bearer values) and known-format tokens whose VALUE looks made-up
+    # (placeholder words, repeats, sequences, low randomness). A random-looking known-format token or a private key stays
+    # actionable there: a real key pasted into a test is still a leak. Intentional fixtures are accepted with --allowlist.
     test_path = bool(_TEST_PATH.search(rel))
     cfg_test_line = _first_cfg_test_line(text) if rel.endswith(".rs") else 0
     for f in cred_findings:
-        if test_path or (cfg_test_line and f.line >= cfg_test_line):
+        in_test = test_path or bool(cfg_test_line and f.line >= cfg_test_line)
+        if in_test and (f.rule in _HEURISTIC_RULES or getattr(f, "_synthetic", False)):
             f.context = "test"
             if sev_rank(f.severity) > sev_rank("medium"):
                 f.severity = "medium"
             f.title += " (in a test/fixture path)"
             f.detail = "This path or code block looks like test data; check it is not a real secret. " + f.detail
+        elif in_test:  # a random-looking known format, or a private key: possibly real, so it stays actionable
+            f.title += " (in a test/fixture path: confirm it is a fixture, or accept it with --allowlist)"
         elif f.rule in _HEURISTIC_RULES and _is_example_or_doc(rel):
             f.context = "example"
             if sev_rank(f.severity) > sev_rank("medium"):
@@ -341,8 +352,19 @@ def scan(root: str, home_mode: bool = False) -> ScanResult:
                 "Scan stopped after %d findings; the rest of the tree was NOT checked" % MAX_FINDINGS, rel))
             break
         if path.is_symlink():
-            res.skipped["symlink"] += 1
-            continue
+            # A link to a regular file INSIDE the scanned folder is read through (analysed under the link's own name, so
+            # a `.claude/settings.json` link to another file in the repo is still checked as Claude settings). Anything
+            # else (outside the folder, broken, a directory) is not followed, and a recognised config is reported.
+            target = Path(os.path.realpath(str(path)))
+            if _inside(root_real, target) and target.is_file():
+                path = target
+            else:
+                res.skipped["symlink"] += 1
+                f = _skip_finding(rel, "it is a symbolic link that points outside the scanned folder, is broken or is not a file, "
+                                       "so its target was not inspected")
+                if f:
+                    res.findings.append(f)
+                continue
         if not _inside(root_real, path):  # e.g. an ancestor directory such as ~/.claude is a symlink elsewhere
             res.skipped["outside_root"] += 1
             f = _skip_finding(rel, "its real location is outside the scanned folder")

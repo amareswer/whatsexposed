@@ -80,11 +80,12 @@ Formats, exit codes, the SARIF mapping and the JSON schema are in [docs/OUTPUT.m
 Real output on a synthetic "compromised" project (fake tokens):
 
 ```
-whatsexposed 0.1.0  (read-only, offline; secrets are never printed in full)
+whatsexposed 0.1.6  (read-only, offline; secrets are never printed in full)
 Root: /tmp/demo [full tree walk]
 Scanned 6 files
 Exposure: 3 credential(s) (anthropic 1, github 1, unknown 1) | 1 file(s) readable by other users | 2 auto-running entries
-Summary: critical 1, high 4, medium 3, low 0, info 0
+Summary (all findings): critical 1, high 4, medium 3, low 0, info 0
+Coverage: complete
 
 == CRITICAL ==
 [hook.suspicious] Agent hook runs a command automatically (SessionStart); looks malicious: downloads and pipes to a shell
@@ -149,7 +150,9 @@ RESPONSE CHECKLIST (do in this order)
 ## How it works
 
 1. **Walk.** It reads the folder you point it at (or, with `--home`, only a fixed list of known locations). It skips `.git`,
-   `node_modules` and similar, never follows symlinks, never opens pipes or devices, and reads only text files up to 1 MB.
+   `node_modules` and similar, never opens pipes or devices, and reads only text files up to 1 MB. A symlink to a regular file
+   inside the scanned folder is read and analysed under the link's own name; any other symlink is not followed, and if it stands in
+   for a recognised config file or config folder it is reported (see Coverage below).
 2. **Classify.** Each file is recognised by its name and place: Claude Code settings, VS Code tasks, MCP configs, Codex config,
    dev containers, `.envrc`, git hooks, agent instruction files, `.env` files and credential stores such as `.npmrc` or `~/.ssh/id_*`.
 3. **Detect.** Three kinds of checks run on what it found:
@@ -158,8 +161,11 @@ RESPONSE CHECKLIST (do in this order)
    - *auto-run configuration*: hooks, status-line and helper commands, run-on-open tasks, MCP servers, environment redirects,
      dev container commands, `.envrc` and git hooks, scored by what the command does (downloads and runs, launches a script, plain);
    - *exposure*: credential files readable by other users, and invisible Unicode in agent instruction files.
-4. **Tidy.** Findings in test and example paths are demoted and kept out of the headline numbers; the same secret is reported once;
-   every secret is redacted before anything is printed or stored.
+4. **Tidy.** Weak guesses (labelled values, URL passwords, Bearer values) in test and example paths, and known-format tokens
+   whose value looks made up (placeholder words, repeats, sequences, too little randomness), are demoted and kept out of the headline
+   numbers. A random-looking known-format token or a private key in a test path stays actionable, because real keys do end up in
+   tests; accept intentional fixtures explicitly with `--allowlist`. The same secret is reported once, and secrets are redacted
+   before anything is printed or stored (see the limits below).
 5. **Report.** You get the Exposure line, findings by severity, and a response checklist. When auto-running entries look
    dangerous the order is **isolate, revoke from a clean device, remove the entries, reissue from a trusted environment**
    (then review MCP servers and re-scan). Revoking promptly limits what a thief can do; creating replacements only on a
@@ -207,12 +213,15 @@ so it also suits locked-down machines and CI images.
   and an old baseline is kept, never overwritten.
 - **Offline.** No network calls and no telemetry (except the optional, separate `webcheck`, which only contacts the one
   site you point it at).
-- **Never prints a full secret.** Output and baselines hold redacted previews and short hash fingerprints, and
-  free-text fields (commands, labels, names) are redacted and stripped of terminal control characters.
-- **Never leaves the folder you point it at.** Symlinks are not followed, and a path whose real location is outside the
-  root is skipped and reported. It never opens named pipes, sockets or devices.
-- **Never silently skips what matters.** An agent or credential config that is oversized, binary, unreadable or
-  outside the root becomes a finding, because hiding persistence in a file the scanner skips is an obvious evasion.
+- **Designed never to print a full secret.** Output and baselines hold redacted previews and short hash fingerprints, and
+  free-text fields (commands, labels, names) are redacted and stripped of terminal control characters. Redaction of free text is a
+  backstop with known limits (a short secret with no telltale name can slip through); see Limitations.
+- **Never leaves the folder you point it at.** A symlink is read only if its real target is a regular file inside the
+  root; anything else is not followed and is reported when it stands in for a recognised config. It never opens named pipes,
+  sockets or devices.
+- **Never silently skips what matters.** An agent or credential config that is oversized, binary, unreadable, a symlink
+  that cannot be followed, or outside the root becomes a finding, and the report says `Coverage: INCOMPLETE`. An incomplete scan
+  is not a clean scan (`--require-complete` makes it exit 1).
 - `--home` reads only a fixed list of known agent and credential locations, not your whole home folder.
 
 ## Usage
@@ -222,12 +231,16 @@ After installing (see above), `whatsexposed` and `python -m whatsexposed` are th
 ```
 python -m whatsexposed scan PATH                 # scan a repo or folder
 python -m whatsexposed scan --home               # known agent/credential locations in your home folder
-python -m whatsexposed scan PATH --json          # machine-readable, includes the exposure summary
+python -m whatsexposed scan PATH --json          # machine-readable (schema: docs/whatsexposed-report.schema.json)
+python -m whatsexposed scan PATH --sarif         # SARIF 2.1.0 for code scanning
+python -m whatsexposed scan PATH --allowlist ok.json   # accept reviewed fixtures (fingerprint + reason)
+python -m whatsexposed scan PATH --require-complete    # also fail when something could not be inspected
 python -m whatsexposed baseline PATH --out base.json
 python -m whatsexposed scan PATH --baseline base.json   # also report drift
 ```
 
-Exit code: `0` nothing at or above `--fail-on` (default `high`), `1` findings, `2` usage error.
+Exit code: `0` nothing at or above `--fail-on` (default `high`), `1` findings (or, with `--require-complete`, an incomplete scan), `2` usage error.
+`--min-severity` only changes which findings are listed: the Exposure line, the summary and the response checklist always cover all findings.
 
 ## What it checks
 
@@ -281,13 +294,16 @@ site on loopback inside the container; the code under test is never pointed at a
   7, round two 1 new class, and round three (config-heavy repos, after broader secret scanning) found 36 false positives among 51
   non-test findings; they are fixed (51 -> 17 non-test medium+ findings, 10 of them hardcoded CI test passwords, 5 legitimate
   hooks/MCP review items, 2 doc/public-key look-alikes), but those fixes were tuned on the same repos. Expect new classes on
-  unfamiliar config-heavy repos. Credentials in test paths and, for guessed shapes, in docs/example files are demoted to medium
-  (still shown, kept out of the exposure count and revoke list). Rule-definition files that contain example secrets will still be
+  unfamiliar config-heavy repos. Guessed shapes in test paths or docs/example files, and made-up-looking tokens in test paths,
+  are demoted to medium (still shown, kept out of the exposure count and revoke list). On the 25 public repos used for tuning,
+  random-looking tokens and private keys in test folders (test certificates) now fail the default gate until accepted with
+  `--allowlist`; that is deliberate, and it means well-known SDK repos are not "clean" under this tool. Rule-definition files that contain example secrets will still be
   flagged. A repo-shipped hook is flagged for review because a malicious one looks the same.
 - It does not check whether a token is still valid (that needs the network) and does not scan git history.
 - A seeded false-negative test (101 synthetic items, research notes not yet published): 89 of 96 seeded items found after
   three rounds of fixes (64 at the start); secrets 34 of 37 shapes (gitleaks 30, trufflehog 20 on the same shapes).
-  Still not covered: JWTs, split-string secrets, labelled passwords in source code, npm lifecycle scripts, and hidden
+  Still not covered: JWTs, split-string secrets, labelled passwords in source code, install scripts inside `node_modules` (only the
+  project's own `package.json` is checked), and hidden
   Unicode in README/docs/source code (Trojan Source). The heuristics for labelled, URL and Bearer values require a letter
   and a digit and reject identifier-shaped values, so letters-only passwords and passphrases are missed on purpose.
 - Login-persistence checks are conservative on purpose: `eval` and inline `python -c` / `node -e` alone are not flagged in startup files (they are routine there), cron jobs, Python `.pth` files and system-wide (root) launch daemons are not read, and they have not been tested against real machines.
@@ -305,5 +321,6 @@ site on loopback inside the container; the code under test is never pointed at a
 
 ## Roadmap ideas
 
-CI mode and SARIF output, more agents and editors, pinned-release packaging for pipx/brew, a user-reviewed allowlist,
-and a measured false-positive rate on real repositories.
+more agents and editors, pinned-release packaging for pipx/brew, offline token checksum checks, detection rules as data,
+and an independent evaluation set (kept separate from the repos used for tuning) that measures false positives, missed
+detections, runtime and memory. Done so far: SARIF output, a GitHub Action, and a user-reviewed allowlist.

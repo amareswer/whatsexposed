@@ -4,66 +4,240 @@
   "title": "whatsexposed scan --json report",
   "description": "Output of `whatsexposed scan --json`. Free-text fields are already redacted and stripped of terminal control characters; secrets are never present in full.",
   "type": "object",
-  "required": ["tool", "version", "root", "home_mode", "files_scanned", "skipped", "exposure", "summary", "findings", "checklist"],
+  "required": [
+    "tool",
+    "version",
+    "root",
+    "home_mode",
+    "files_scanned",
+    "skipped",
+    "coverage",
+    "min_severity",
+    "findings_total",
+    "findings_shown",
+    "exposure",
+    "summary",
+    "findings",
+    "checklist"
+  ],
   "properties": {
-    "tool": {"const": "whatsexposed"},
-    "version": {"type": "string"},
-    "root": {"type": "string", "description": "Folder that was scanned."},
-    "home_mode": {"type": "boolean", "description": "True for `scan --home` (fixed list of known locations only)."},
-    "files_scanned": {"type": "integer", "minimum": 0},
+    "tool": {
+      "const": "whatsexposed"
+    },
+    "version": {
+      "type": "string"
+    },
+    "root": {
+      "type": "string",
+      "description": "Folder that was scanned."
+    },
+    "home_mode": {
+      "type": "boolean",
+      "description": "True for `scan --home` (fixed list of known locations only)."
+    },
+    "files_scanned": {
+      "type": "integer",
+      "minimum": 0
+    },
     "skipped": {
       "type": "object",
       "description": "Counts of things that were not analysed. Never silently dropped: a skipped agent or credential config also becomes a scan.config_skipped finding.",
-      "additionalProperties": {"type": "integer", "minimum": 0}
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
     },
     "exposure": {
       "type": "object",
-      "required": ["credentials", "credentials_by_provider", "files_readable_by_others", "auto_running_entries", "test_fixture_findings"],
+      "required": [
+        "credentials",
+        "credentials_by_provider",
+        "files_readable_by_others",
+        "auto_running_entries",
+        "test_fixture_findings",
+        "accepted_findings"
+      ],
       "properties": {
-        "credentials": {"type": "integer", "minimum": 0},
-        "credentials_by_provider": {"type": "object", "additionalProperties": {"type": "integer"}},
-        "files_readable_by_others": {"type": "integer", "minimum": 0},
-        "auto_running_entries": {"type": "integer", "minimum": 0},
-        "test_fixture_findings": {"type": "integer", "minimum": 0}
-      }
+        "credentials": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "credentials_by_provider": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
+        "files_readable_by_others": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "auto_running_entries": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "test_fixture_findings": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "accepted_findings": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Findings accepted by --allowlist."
+        }
+      },
+      "description": "Always computed from ALL findings, never only the listed ones."
     },
     "summary": {
       "type": "object",
-      "description": "Finding counts per severity.",
-      "required": ["critical", "high", "medium", "low", "info"],
-      "additionalProperties": {"type": "integer", "minimum": 0}
+      "description": "Finding counts per severity, over ALL findings (not only the listed ones).",
+      "required": [
+        "critical",
+        "high",
+        "medium",
+        "low",
+        "info"
+      ],
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
     },
-    "findings": {"type": "array", "items": {"$ref": "#/definitions/finding"}},
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/finding"
+      }
+    },
     "checklist": {
       "type": "array",
-      "description": "Ordered response steps (isolate, revoke, remove, then recreate). Empty when there is nothing to do.",
+      "description": "Ordered response steps built from ALL findings (isolate, revoke, remove, then recreate). Empty when there is nothing to do.",
       "items": {
         "type": "object",
-        "required": ["title", "why", "items"],
+        "required": [
+          "title",
+          "why",
+          "items"
+        ],
         "properties": {
-          "title": {"type": "string"},
-          "why": {"type": "string"},
-          "items": {"type": "array", "items": {"type": "string"}}
+          "title": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         }
       }
+    },
+    "coverage": {
+      "type": "object",
+      "description": "Completeness, separate from severity. complete is false when relevant files or folders could not be inspected (symlinked config, unreadable folder, truncated scan); such a scan is not a clean result.",
+      "required": [
+        "complete",
+        "not_inspected"
+      ],
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "not_inspected": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "min_severity": {
+      "enum": [
+        "info",
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ],
+      "description": "The --min-severity value: it only filters the findings list."
+    },
+    "findings_total": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "All findings, before --min-severity."
+    },
+    "findings_shown": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Findings listed in `findings`."
     }
   },
   "definitions": {
     "finding": {
       "type": "object",
-      "required": ["rule", "severity", "title", "path", "detail", "line", "evidence", "tool", "provider", "fingerprint", "context"],
+      "required": [
+        "rule",
+        "severity",
+        "title",
+        "path",
+        "detail",
+        "line",
+        "evidence",
+        "tool",
+        "provider",
+        "fingerprint",
+        "context"
+      ],
       "properties": {
-        "rule": {"type": "string", "description": "Stable rule id, e.g. cred.github_token, hook.suspicious, mcp.unpinned, drift.hook_added."},
-        "severity": {"enum": ["info", "low", "medium", "high", "critical"]},
-        "title": {"type": "string"},
-        "path": {"type": "string", "description": "Relative to `root` (relative to the home folder with --home)."},
-        "detail": {"type": "string"},
-        "line": {"type": "integer", "minimum": 0, "description": "1-based; 0 when unknown."},
-        "evidence": {"type": "string", "description": "Redacted. Never contains a full secret."},
-        "tool": {"type": "string", "description": "Which tool or file type the finding belongs to (claude-code, codex, gemini, cursor, npm, launchd, ...)."},
-        "provider": {"type": "string", "description": "Credential provider when the rule is a credential rule."},
-        "fingerprint": {"type": "string", "description": "Truncated sha256 of a secret, so the same secret can be tracked without storing it."},
-        "context": {"type": "string", "description": "\"test\" when the finding is in test or fixture code (demoted, kept out of the exposure count and revoke list)."}
+        "rule": {
+          "type": "string",
+          "description": "Stable rule id, e.g. cred.github_token, hook.suspicious, mcp.unpinned, drift.hook_added."
+        },
+        "severity": {
+          "enum": [
+            "info",
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "description": "Relative to `root` (relative to the home folder with --home)."
+        },
+        "detail": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "1-based; 0 when unknown."
+        },
+        "evidence": {
+          "type": "string",
+          "description": "Redacted. Never contains a full secret."
+        },
+        "tool": {
+          "type": "string",
+          "description": "Which tool or file type the finding belongs to (claude-code, codex, gemini, cursor, npm, launchd, ...)."
+        },
+        "provider": {
+          "type": "string",
+          "description": "Credential provider when the rule is a credential rule."
+        },
+        "fingerprint": {
+          "type": "string",
+          "description": "Truncated sha256 of a secret, so the same secret can be tracked without storing it."
+        },
+        "context": {
+          "type": "string",
+          "description": "\"test\" or \"example\" when a weak finding is demoted for sitting in test or example files; \"allowed\" when accepted by --allowlist. Demoted and allowed findings stay out of the exposure count and revoke list."
+        }
       }
     }
   }

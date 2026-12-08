@@ -15,6 +15,16 @@ def _filter(findings: List[Finding], min_sev: str) -> List[Finding]:
     return [f for f in findings if sev_rank(f.severity) >= sev_rank(min_sev)]
 
 
+# Findings that mean "something relevant was NOT inspected". A scan with any of these is incomplete, whatever the severities say.
+COVERAGE_RULES = ("scan.config_skipped", "scan.truncated", "scan.unreadable_dir")
+
+
+def coverage(findings: List[Finding]) -> Dict[str, object]:
+    """Completeness, reported separately from severity: a scan that could not inspect relevant files is not a clean scan."""
+    n = len([f for f in findings if f.rule in COVERAGE_RULES])
+    return {"complete": n == 0, "not_inspected": n}
+
+
 def summary(findings: List[Finding]) -> Dict[str, int]:
     counts = Counter(f.severity for f in findings)
     return {s: counts.get(s, 0) for s in reversed(SEVERITIES)}
@@ -31,7 +41,8 @@ def exposure(findings: List[Finding]) -> Dict[str, object]:
         "credentials_by_provider": {k: len(v) for k, v in sorted(by_provider.items())},
         "files_readable_by_others": len([f for f in findings if f.rule == "perm.loose"]),
         "auto_running_entries": len([f for f in findings if f.rule.startswith(("hook.", "task.", "env.")) and sev_rank(f.severity) >= sev_rank("medium")]),
-        "test_fixture_findings": len([f for f in findings if f.context]),
+        "test_fixture_findings": len([f for f in findings if f.context in ("test", "example")]),
+        "accepted_findings": len([f for f in findings if f.context == "allowed"]),
     }
 
 
@@ -43,6 +54,8 @@ def exposure_line(findings: List[Finding]) -> str:
         "y" if e["auto_running_entries"] == 1 else "ies")
     if e["test_fixture_findings"]:
         line += " | %d test/example finding(s) demoted to medium" % e["test_fixture_findings"]
+    if e["accepted_findings"]:
+        line += " | %d finding(s) accepted by the allowlist" % e["accepted_findings"]
     return line
 
 
@@ -56,10 +69,14 @@ def to_json(res: ScanResult, findings: List[Finding], min_sev: str = "info") -> 
             "home_mode": res.home_mode,
             "files_scanned": res.scanned,
             "skipped": res.skipped,
-            "exposure": exposure(shown),
-            "summary": summary(shown),
+            "coverage": coverage(findings),
+            "min_severity": min_sev,
+            "findings_total": len(findings),
+            "findings_shown": len(shown),
+            "exposure": exposure(findings),  # always from ALL findings: --min-severity only changes what is listed
+            "summary": summary(findings),
             "findings": [f.to_dict() for f in shown],
-            "checklist": build_checklist(shown),
+            "checklist": build_checklist(findings),
         },
         indent=2,
     )
@@ -109,6 +126,7 @@ def to_sarif(res: ScanResult, findings: List[Finding], min_sev: str = "info") ->
                 "rules": list(rules.values()),
             }},
             "invocations": [{"executionSuccessful": True}],
+            "properties": {"coverageComplete": coverage(findings)["complete"], "findingsTotal": len(findings)},
             "results": results,
         }],
     }
@@ -122,11 +140,19 @@ def to_text(res: ScanResult, findings: List[Finding], min_sev: str = "info") -> 
     lines.append("Root: %s [%s]" % (clean_text(res.root), mode))
     skipped = ", ".join("%d %s" % (v, k) for k, v in res.skipped.items() if v)
     lines.append("Scanned %d files%s" % (res.scanned, " (skipped: %s)" % skipped if skipped else ""))
-    lines.append(exposure_line(shown))
-    lines.append("Summary: " + ", ".join("%s %d" % (k, v) for k, v in summary(shown).items()))
+    cov = coverage(findings)
+    lines.append(exposure_line(findings))  # from ALL findings: hiding low severities must not hide a credential
+    lines.append("Summary (all findings): " + ", ".join("%s %d" % (k, v) for k, v in summary(findings).items()))
+    if len(shown) != len(findings):
+        lines.append("Showing %d of %d findings (at or above '%s'; --min-severity only changes the list)" % (
+            len(shown), len(findings), min_sev))
+    lines.append("Coverage: complete" if cov["complete"] else
+                 "Coverage: INCOMPLETE, %d item(s) could NOT be inspected (see the scan.* findings): this is not a clean result" %
+                 cov["not_inspected"])
     lines.append("")
     if not shown:
-        lines.append("No findings at or above '%s'." % min_sev)
+        lines.append("No findings at or above '%s'%s." % (
+            min_sev, "" if cov["complete"] else ", but the scan was incomplete"))
     current = None
     for f in shown:
         if f.severity != current:
@@ -139,7 +165,7 @@ def to_text(res: ScanResult, findings: List[Finding], min_sev: str = "info") -> 
             lines.append("    why: %s" % f.detail)
         if f.evidence:
             lines.append("    evidence: %s" % f.evidence)
-    steps = build_checklist(shown)
+    steps = build_checklist(findings)
     if steps:
         lines.append("")
         lines.append("RESPONSE CHECKLIST (do in this order)")

@@ -366,6 +366,41 @@ def _jwt_role_is_service_role(token: str) -> bool:
         return False
 
 
+_SYNTH_WORDS = re.compile(
+    r"(test|fake|dummy|example|sample|mock|placeholder|redacted|notreal|not_real|invalid|demo|todo|changeme|your[_-]?(key|token)|"
+    r"foobar|abcdef|abc123|xxxx|0000|1111|1234)", re.I)
+_ALPHA = "abcdefghijklmnopqrstuvwxyz"
+_DIGITS = "0123456789"
+
+
+def looks_synthetic(value: str) -> bool:
+    """True when a token value reads like a made-up fixture: placeholder words, a repeated or sequential pattern, or too
+    little randomness. Used only to decide whether a known-format token inside a test path may be demoted; a random-looking
+    value is treated as possibly real, because real keys do end up in tests. Offline and conservative: it cannot prove a key is fake."""
+    v = value.strip()
+    body = re.sub(r"[^A-Za-z0-9]", "", v)
+    if len(body) < 12:
+        return True
+    if _SYNTH_WORDS.search(v):
+        return True
+    low = body.lower()
+    if any(run in low for run in [c * 6 for c in set(low)] ):
+        return True  # one character six or more times in a row
+    for seq in (_ALPHA, _DIGITS):
+        for i in range(len(seq) - 5):
+            if seq[i:i + 6] in low:
+                return True  # abcdef / 123456 style runs
+    for period in range(1, 13):
+        if len(body) >= period * 3 and body == (body[:period] * (len(body) // period + 1))[:len(body)]:
+            return True  # the same short block repeated
+    counts: Dict[str, int] = {}
+    for ch in body[4:]:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = float(sum(counts.values()))
+    entropy = -sum((c / n) * math.log2(c / n) for c in counts.values()) if n else 0.0
+    return entropy < 3.4
+
+
 def _line_of(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
 
@@ -400,19 +435,19 @@ def scan_text(
                 evidence = "private key header (body not shown)"
             else:
                 evidence = redact(secret)
-            findings.append(
-                Finding(
-                    rule=rule,
-                    severity=severity,
-                    title="%s found" % label,
-                    path=relpath,
-                    line=_line_of(text, m.start()),
-                    evidence=evidence,
-                    tool=tool,
-                    provider=provider,
-                    fingerprint=fingerprint(secret),
-                )
+            found = Finding(
+                rule=rule,
+                severity=severity,
+                title="%s found" % label,
+                path=relpath,
+                line=_line_of(text, m.start()),
+                evidence=evidence,
+                tool=tool,
+                provider=provider,
+                fingerprint=fingerprint(secret),
             )
+            found._synthetic = rule != "cred.private_key" and looks_synthetic(secret)  # transient: never serialised
+            findings.append(found)
 
     # Shapes that are distinctive in any file: a password inside a URL, and an Authorization: Bearer header.
     for rule, label, rx in (("cred.url_password", "Password embedded in a URL", ASSIGN_URL),

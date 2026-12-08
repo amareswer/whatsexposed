@@ -52,9 +52,19 @@ def load_snapshot(path: str) -> Dict[str, Any]:
     files, creds = data.get("files"), data.get("credentials")
     if not isinstance(files, dict) or not isinstance(creds, dict):
         raise ValueError("malformed baseline file (files/credentials must be objects)")
-    for entry in files.values():
-        if not isinstance(entry, dict) or any(not isinstance(entry.get(k, {}), dict) for k in ("hooks", "mcp", "tasks")):
+    for rel, entry in files.items():
+        if not isinstance(rel, str) or not isinstance(entry, dict):
             raise ValueError("malformed baseline file (bad file entry)")
+        for key in ("hooks", "mcp", "tasks"):
+            sub = entry.get(key, {})
+            if not isinstance(sub, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in sub.items()):
+                raise ValueError("malformed baseline file (bad %s entry for %r)" % (key, rel[:60]))
+        if not isinstance(entry.get("sha256", ""), str) or not isinstance(entry.get("kinds", []), list):
+            raise ValueError("malformed baseline file (bad file entry)")
+    for fp, info in creds.items():
+        if not isinstance(fp, str) or not isinstance(info, dict) or any(
+                not isinstance(info.get(k, ""), str) for k in ("path", "rule", "provider")):
+            raise ValueError("malformed baseline file (bad credential entry)")
     return data
 
 

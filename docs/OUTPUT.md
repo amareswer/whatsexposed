@@ -17,7 +17,27 @@
 | 1 | At least one finding at or above `--fail-on`. |
 | 2 | Could not scan (bad path, unreadable baseline, ...). |
 
-`--min-severity` only hides findings in the output; it does not change the exit code. `--fail-on` does.
+`--min-severity` only hides findings in the list; it does not change the exit code, the Exposure line, the summary or the response
+checklist, which always cover ALL findings (`findings_total` vs `findings_shown` in JSON). `--fail-on` sets the exit-code threshold.
+`--require-complete` also exits 1 when the scan could not inspect something relevant (see Coverage).
+
+## Coverage
+
+Completeness is reported separately from severity: `coverage.complete` is false (and the text report says `Coverage: INCOMPLETE`) when a
+recognised config file or config folder could not be inspected (a symlink that cannot be followed, an oversized, binary or unreadable
+file or folder, or a truncated scan). Such a scan is not a clean result. In SARIF it is `runs[0].properties.coverageComplete`.
+
+## Allowlist (`--allowlist FILE`)
+
+Intentional fixtures, for example a test token or test private key that you have reviewed, can be accepted by fingerprint:
+
+```json
+{"version": 1, "allow": [{"fingerprint": "<from the finding>", "reason": "test certificate used by tests/tls", "path": "tests/certs/server.key"}]}
+```
+
+`fingerprint` (8+ characters of the truncated hash shown in `--json`) and a non-empty `reason` are required; `path` is optional and, when
+present, must match. An accepted finding is still listed (severity `info`, `context` `allowed`, the reason in the title) but is kept out
+of the exposure count and the revoke checklist. The file holds hashes, never secrets. Review it like code.
 
 ## SARIF mapping
 
