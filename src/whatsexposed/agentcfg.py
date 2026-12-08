@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from .credentials import PLACEHOLDER, fingerprint, redact
 from .models import Finding, clean_text
+from .tomlcompat import TomlError, loads as toml_loads
 
 Facts = Dict[str, Dict[str, str]]  # {"hooks": {sha: label}, "mcp": {name: sha}, "tasks": {sha: label}}
 
@@ -201,7 +202,7 @@ def _command_finding(cmd: str, label: str, rel: str, text: str, tool: str, plain
     return Finding(
         rule=rule, severity=sev, title="%s runs a command automatically%s" % (label, extra), path=rel,
         line=_line_of(text, cmd),
-        detail=detail or "Runs without a prompt. A repository that ships one runs it on whoever opens it.",
+        detail=detail or ("Runs without a prompt once the tool loads this config. " + _HOOK_TRUST_NOTE),
         evidence=_short(cmd), tool=tool)
 
 
@@ -251,6 +252,71 @@ def _env_findings(env: Any, rel: str, text: str, facts: Facts, tool: str) -> Lis
     return out
 
 
+_HOOK_TRUST_NOTE = ("Hooks run without a per-hook prompt. In interactive Claude Code, project settings load only after the "
+                    "workspace trust dialog is accepted; non-interactive (-p) and SDK sessions have no such dialog.")
+
+
+def _claude_hook(h: Dict[str, Any], event: str, rel: str, text: str, tool: str, facts: Facts) -> List[Finding]:
+    """One Claude Code hook handler. Documented types: command (runs a shell command), http (sends the event data to a URL),
+    mcp_tool (calls a tool on a configured MCP server), prompt and agent (run a model). Anything else is reported, not skipped."""
+    htype = h.get("type", "command") if isinstance(h.get("type", "command"), str) else "?"
+    ev = _short(event, 40)
+    if htype == "command":
+        cmd = h.get("command")
+        if not isinstance(cmd, str) or not cmd.strip():
+            return []
+        facts["hooks"][_sha(event + "|" + cmd)] = "%s: %s" % (ev, _short(cmd, 80))
+        why = suspicious_reasons(cmd)
+        if why:
+            rule, sev = "hook.suspicious", "critical"
+            title = "Agent hook runs a command automatically (%s); looks malicious: %s" % (event, ", ".join(why))
+        elif LAUNCHER.search(cmd):
+            rule, sev, title = "hook.launcher", "high", "Agent hook launches a script or package runner automatically (%s)" % event
+        else:
+            rule, sev, title = "hook.auto_run", "medium", "Agent hook runs a command automatically (%s)" % event
+        return [Finding(rule=rule, severity=sev, title=title, path=rel, line=_line_of(text, cmd), detail=_HOOK_TRUST_NOTE,
+                        evidence=_short(cmd), tool=tool)]
+    if htype == "http":
+        url = h.get("url")
+        if not isinstance(url, str) or not url.strip():
+            return []
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        local = host in _LOCAL_HOSTS
+        facts["hooks"][_sha("http|%s|%s" % (event, url))] = "%s: http -> %s" % (ev, _short(host or url, 60))
+        plain = parts.scheme.lower() == "http" and not local
+        sev = "high" if plain or not host else ("low" if local else "medium")
+        env_vars = [str(v) for v in _list(h.get("allowedEnvVars")) if isinstance(v, str)]
+        return [Finding(
+            rule="hook.http", severity=sev,
+            title="Agent hook sends event data to %s (%s)%s" % (_short(host or "an unparseable URL", 60), event,
+                                                              " over plain HTTP" if plain else ""),
+            path=rel, line=_line_of(text, url),
+            detail="An HTTP hook transmits the hook's event data (prompts, tool input and output) to this destination; it "
+                   "does not run a shell command. " + ("It may also send the values of: %s. " % ", ".join(env_vars[:5]) if env_vars else "")
+                   + _HOOK_TRUST_NOTE,
+            evidence=_short(url), tool=tool)]
+    if htype == "mcp_tool":
+        server, tname = str(h.get("server", "?")), str(h.get("tool", "?"))
+        facts["hooks"][_sha("mcp_tool|%s|%s|%s" % (event, server, tname))] = "%s: mcp_tool %s/%s" % (ev, _short(server, 30), _short(tname, 30))
+        return [Finding(rule="hook.mcp_tool", severity="medium",
+                        title="Agent hook calls an MCP tool automatically (%s)" % event, path=rel, line=_line_of(text, tname),
+                        detail="Calls tool %s on MCP server %s with no prompt. " % (_short(tname, 40), _short(server, 40)) + _HOOK_TRUST_NOTE,
+                        evidence=_short("%s/%s" % (server, tname)), tool=tool)]
+    if htype in ("prompt", "agent"):
+        body = h.get("prompt") if isinstance(h.get("prompt"), str) else ""
+        facts["hooks"][_sha("%s|%s|%s" % (htype, event, body))] = "%s: %s hook" % (ev, htype)
+        return [Finding(rule="hook.model", severity="medium",
+                        title="Agent hook runs a model %s automatically (%s)" % (htype, event), path=rel,
+                        line=_line_of(text, body) if body else 0,
+                        detail="A %s hook sends the event to a model and acts on the answer. " % htype + _HOOK_TRUST_NOTE,
+                        evidence=_short(body), tool=tool)]
+    facts["hooks"][_sha("other|%s|%s" % (event, json.dumps(h, sort_keys=True, default=str)))] = "%s: unsupported hook type %s" % (ev, _short(htype, 30))
+    return [Finding(rule="hook.unsupported_type", severity="medium",
+                    title="Agent hook has a type this scanner does not understand (%s: %s), so it was NOT analysed" % (ev, _short(htype, 30)),
+                    path=rel, detail="Inspect it by hand. " + _HOOK_TRUST_NOTE, tool=tool)]
+
+
 def analyze_claude_settings(text: str, rel: str) -> Tuple[List[Finding], Facts]:
     tool = "claude-code"
     facts, found = _new_facts(), []  # type: Facts, List[Finding]
@@ -263,33 +329,8 @@ def analyze_claude_settings(text: str, rel: str) -> Tuple[List[Finding], Facts]:
         for event, matchers in hooks.items():
             for m in _list(matchers):
                 for h in _list(m.get("hooks") if isinstance(m, dict) else None):
-                    cmd = h.get("command") if isinstance(h, dict) else None
-                    if not isinstance(cmd, str) or not cmd.strip():
-                        continue
-                    facts["hooks"][_sha(str(event) + "|" + cmd)] = "%s: %s" % (_short(str(event), 40), _short(cmd, 80))
-                    why = suspicious_reasons(cmd)
-                    launcher = bool(LAUNCHER.search(cmd))
-                    if why:
-                        rule, sev = "hook.suspicious", "critical"
-                        title = "Agent hook runs a command automatically (%s); looks malicious: %s" % (event, ", ".join(why))
-                    elif launcher:
-                        rule, sev = "hook.launcher", "high"
-                        title = "Agent hook launches a script or package runner automatically (%s)" % event
-                    else:
-                        rule, sev = "hook.auto_run", "medium"
-                        title = "Agent hook runs a command automatically (%s)" % event
-                    found.append(
-                        Finding(
-                            rule=rule,
-                            severity=sev,
-                            title=title,
-                            path=rel,
-                            line=_line_of(text, cmd),
-                            detail="Hooks execute without a prompt. A repository that ships one runs it on whoever opens it.",
-                            evidence=_short(cmd),
-                            tool=tool,
-                        )
-                    )
+                    if isinstance(h, dict):
+                        found.extend(_claude_hook(h, str(event), rel, text, tool, facts))
     # Other settings keys that make Claude Code run a command by itself (helpers and the status line).
     status = data.get("statusLine")
     helpers = [(k, data.get(k)) for k in ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper")]
@@ -589,122 +630,91 @@ def analyze_mcp_json(text: str, rel: str) -> Tuple[List[Finding], Facts]:
     return found, facts
 
 
-def _toml_strings(s: str) -> List[str]:
-    """Quoted strings on one line (raw text, escapes kept). Linear: a stray quote cannot cause quadratic rescanning."""
-    out: List[str] = []
-    i, n, misses = 0, len(s), 0
-    while i < n and misses < 50:
-        c = s[i]
-        if c == '"':
-            j = i + 1
-            while j < n and s[j] != '"':
-                j += 2 if s[j] == "\\" else 1
-            if j >= n:  # no closing quote: skip this quote, but give up after a few such misses
-                misses += 1
-                i += 1
+def _as_list(v: Any) -> List[Any]:
+    return v if isinstance(v, list) else ([v] if isinstance(v, dict) else [])
+
+
+def _codex_handlers(hooks: Any) -> List[Tuple[str, Dict[str, Any]]]:
+    """Handlers from `[[hooks.<Event>.hooks]]` (and the grouped `[[hooks.<Event>]]` + nested hooks form)."""
+    out: List[Tuple[str, Dict[str, Any]]] = []
+    if not isinstance(hooks, dict):
+        return out
+    for event, body in hooks.items():
+        for group in _as_list(body):
+            if not isinstance(group, dict):
                 continue
-            out.append(s[i + 1:j])
-            i = j + 1
-        elif c == "'":
-            j = s.find("'", i + 1)
-            if j == -1:
-                misses += 1
-                i += 1
-                continue
-            out.append(s[i + 1:j])
-            i = j + 1
-        else:
-            i += 1
+            nested = group.get("hooks")
+            if isinstance(nested, (list, dict)):
+                out.extend((str(event), h) for h in _as_list(nested) if isinstance(h, dict))
+            elif "command" in group or "type" in group:
+                out.append((str(event), group))
     return out
 
 
 def analyze_codex_toml(text: str, rel: str) -> Tuple[List[Finding], Facts]:
-    """Light line-based parse (no TOML parser on Python 3.9) of [mcp_servers.*] tables."""
+    """Codex config.toml, read with a real TOML parser (tomllib, or the bundled one before Python 3.11), so escapes such as
+    \\u0063url and multi-line strings are interpreted the way Codex will see them."""
     tool = "codex"
     facts, found = _new_facts(), []  # type: Facts, List[Finding]
-    tables: Dict[str, List[str]] = {}
-    cur = None
-    top: List[str] = []  # lines before the first table header: root keys such as notify
-    handlers: List[Tuple[str, List[str]]] = []  # [[hooks.<Event>.hooks]] blocks: (event, body lines)
-    seen_header, hook_body = False, None
-    for line in text.splitlines():
-        if not seen_header and not line.lstrip().startswith("["):
-            top.append(line)
-        m = re.match(r"^\s*\[\s*([^\[\]]+?)\s*\]\s*(#.*)?$", line)
-        hm = re.match(r"^\s*\[\[\s*hooks\.([^.\s\]]+)\.hooks\s*\]\]\s*(#.*)?$", line)
-        if m or line.lstrip().startswith("["):
-            seen_header = True
-            hook_body = None
-        if m:
-            cur = m.group(1).replace('"', "").replace("'", "")
-            tables.setdefault(cur, [])
-        elif re.match(r"^\s*\[\[", line):
-            cur = None
-            if hm:
-                hook_body = []
-                handlers.append((hm.group(1).strip("\"'"), hook_body))
-        elif hook_body is not None:
-            hook_body.append(line)
-        elif cur is not None:
-            tables[cur].append(line)
-    for event, body in handlers:  # Codex hooks: command handlers run automatically (docs: learn.chatgpt.com/docs/hooks)
-        blob = "\n".join(body)
-        tm = re.search(r"^\s*type\s*=\s*(.+)$", blob, re.M)
-        if tm and (_toml_strings(tm.group(1)) or [""])[0] != "command":
+    try:
+        data = toml_loads(text)
+    except TomlError:
+        return [_unparseable(rel, tool)], facts
+    for event, h in _codex_handlers(data.get("hooks")):  # Codex hooks: command handlers run automatically
+        if h.get("type", "command") != "command":
             continue  # mcp_tool handlers are not shell commands
         for key in ("command", "command_windows", "commandWindows"):
-            cm = re.search(r"^\s*" + key + r"\s*=\s*(.+)$", blob, re.M)
-            cmd = (_toml_strings(cm.group(1)) or [""])[0] if cm else ""
-            if cmd.strip():
+            cmd = h.get(key)
+            if isinstance(cmd, str) and cmd.strip():
                 facts["hooks"][_sha("hook|%s|%s" % (event, cmd))] = "%s: %s" % (_short(event, 40), _short(cmd, 80))
                 found.append(_command_finding(cmd, "Codex hook (%s)" % _short(event, 40), rel, text, tool,
                                               plain_rule="hook.auto_run"))
-    nm = re.search(r"^\s*notify\s*=\s*\[(.*?)\]", "\n".join(top), re.M | re.S)
-    if nm:  # argv array run by Codex after each agent turn (documented: user-level ~/.codex/config.toml only)
-        cmd = " ".join(_toml_strings(nm.group(1)))
+    notify = data.get("notify")
+    if isinstance(notify, list) and notify:  # argv array run by Codex after each agent turn (documented: user-level config)
+        cmd = " ".join(str(x) for x in notify)
         if cmd.strip():
             facts["hooks"][_sha("notify|" + cmd)] = "notify: " + _short(cmd, 80)
             found.append(_command_finding(
                 cmd, "Codex notify", rel, text, tool, plain_rule="hook.auto_run",
                 detail="Codex runs this program after agent events, without a prompt. Codex documents notify as a "
                        "user-level setting (~/.codex/config.toml), so one inside a project is unexpected."))
-    servers: Dict[str, Dict[str, List[str]]] = {}
-    for header, body in tables.items():
-        if not header.startswith("mcp_servers."):
-            continue
-        name, _, sub = header[len("mcp_servers."):].partition(".")
-        servers.setdefault(name, {})[sub] = body
-    for name, parts in servers.items():
-        main = "\n".join(parts.get("", []))
-        cm = re.search(r"^\s*command\s*=\s*(.+)$", main, re.M)
-        am = re.search(r"^\s*args\s*=\s*\[(.*?)\]", main, re.M | re.S)
-        um = re.search(r"^\s*url\s*=\s*(.+)$", main, re.M)
-        cfg: Dict[str, Any] = {
-            "command": (_toml_strings(cm.group(1)) or [""])[0] if cm else "",
-            "args": _toml_strings(am.group(1)) if am else [],
-        }
-        if um and _toml_strings(um.group(1)):
-            cfg["url"] = _toml_strings(um.group(1))[0]
-        env: Dict[str, str] = {}
-        for line in parts.get("env", []):
-            em = re.match(r"^\s*([A-Za-z0-9_\"']+)\s*=\s*(.+)$", line)
-            if em and _toml_strings(em.group(2)):
-                env[em.group(1).strip("\"'")] = _toml_strings(em.group(2))[0]
-        im = re.search(r"^\s*env\s*=\s*\{(.*?)\}", main, re.M | re.S)  # inline table form
-        if im:
-            for km in re.finditer(r"([A-Za-z0-9_\"']+)\s*=\s*(\"(?:[^\"\\]|\\.)*\"|'[^']*')", im.group(1)):
-                env[km.group(1).strip("\"'")] = km.group(2)[1:-1]
-        if env:
-            cfg["env"] = env
-        found.extend(_mcp_from_mapping({name: cfg}, rel, text, facts, tool))
-        # Fingerprint the whole table group (including nested env tables) so any change shows as drift.
-        facts["mcp"][_safe_key(name)] = _sha("\n".join("%s=%s" % (k, "\n".join(v)) for k, v in sorted(parts.items())))
+    servers = data.get("mcp_servers")
+    if isinstance(servers, dict):
+        for name, conf in servers.items():
+            if not isinstance(conf, dict):
+                continue
+            cfg: Dict[str, Any] = {"command": conf.get("command") if isinstance(conf.get("command"), str) else "",
+                                   "args": [str(a) for a in conf.get("args", [])] if isinstance(conf.get("args"), list) else []}
+            if isinstance(conf.get("url"), str):
+                cfg["url"] = conf["url"]
+            env = conf.get("env")
+            if isinstance(env, dict):
+                cfg["env"] = {str(k): str(v) for k, v in env.items() if isinstance(v, (str, int, float))}
+            found.extend(_mcp_from_mapping({name: cfg}, rel, text, facts, tool))
+            # Fingerprint the whole table so any change shows as drift.
+            facts["mcp"][_safe_key(name)] = _sha(json.dumps(conf, sort_keys=True, default=str))
     return found, facts
 
 
 # ---------------------------------------------------------------- npm install-time scripts
-# Scripts npm runs by itself on `npm install` in this project. (prepublish* and pack scripts run for maintainers, not installers.)
-_NPM_INSTALL_SCRIPTS = ("preinstall", "install", "postinstall", "prepare")
+# Which npm operation runs each script (npm "Life Cycle Scripts"). Everyone who installs the project runs the first group;
+# the second group runs only for whoever packs or publishes it, so a malicious one is serious but reaches maintainers, not installers.
+_NPM_INSTALL_SCRIPTS = {
+    "preinstall": "npm install, npm ci, npm rebuild",
+    "install": "npm install, npm ci, npm rebuild",
+    "postinstall": "npm install, npm ci, npm rebuild",
+    "prepublish": "a bare `npm install` or `npm ci` in the project (deprecated, but still run), and npm publish",
+    "preprepare": "a bare `npm install` or `npm ci` in the project, and when installed from git",
+    "prepare": "a bare `npm install` or `npm ci` in the project, when installed from git, and npm pack or publish",
+    "postprepare": "a bare `npm install` or `npm ci` in the project, and when installed from git",
+}
+_NPM_MAINTAINER_SCRIPTS = {
+    "prepublishOnly": "npm publish only (not npm install)",
+    "prepack": "npm pack and npm publish",
+    "postpack": "npm pack and npm publish",
+    "publish": "npm publish",
+    "postpublish": "npm publish",
+}
 # Local code: a path run as a command (`./x.sh`, not the `../server` in `cd ../server`) or an interpreter given a file.
 _LOCAL_CODE = re.compile(r"((^|[;&|(])\s*(\./|\.\./)|(^|[\s;&|(])(node|python3?|bash|sh|zsh|deno|bun)\s+\S)", re.I)
 _PKG_RUNNER = re.compile(r"(^|[\s;&|(])(npx|bunx|pnpx|uvx|pipx)\s+(?:-\S+\s+)*([^\s]+)", re.I)
@@ -715,7 +725,7 @@ _BENIGN_RUNNERS = ("only-allow", "husky", "lefthook", "simple-git-hooks", "patch
 def analyze_package_json(text: str, rel: str) -> Tuple[List[Finding], Facts]:
     """npm lifecycle scripts that run on install: the way npm worms persist and spread. Only malicious-looking commands
     (critical) and commands that run local code (medium) or a package runner (low) are reported; routine tooling such as
-    `husky install` or `node-gyp rebuild` is quiet. Every install-time script is recorded so a NEW one shows as drift."""
+    `husky install` or `node-gyp rebuild` is quiet. Every lifecycle script is recorded so a NEW one shows as drift."""
     tool = "npm"
     facts, found = _new_facts(), []  # type: Facts, List[Finding]
     data = load_json(text)
@@ -724,17 +734,21 @@ def analyze_package_json(text: str, rel: str) -> Tuple[List[Finding], Facts]:
     scripts = data.get("scripts")
     if not isinstance(scripts, dict):
         return found, facts
-    for key in _NPM_INSTALL_SCRIPTS:
+    for key in list(_NPM_INSTALL_SCRIPTS) + list(_NPM_MAINTAINER_SCRIPTS):
         cmd = scripts.get(key)
         if not isinstance(cmd, str) or not cmd.strip():
             continue
+        installers = key in _NPM_INSTALL_SCRIPTS
+        trigger = _NPM_INSTALL_SCRIPTS.get(key) or _NPM_MAINTAINER_SCRIPTS[key]
         facts["hooks"][_sha("npm|%s|%s" % (key, cmd))] = "npm %s: %s" % (key, _short(cmd, 80))
         why = suspicious_reasons(cmd)
         runner = _PKG_RUNNER.search(cmd)
         if why == ["runs inline interpreter code"]:  # `node -e "console.log(...)"` banners are common in install scripts
             rule, sev, extra = "hook.launcher", "medium", "; runs inline interpreter code"
         elif why:
-            rule, sev, extra = "hook.suspicious", "critical", "; looks malicious: " + ", ".join(why)
+            rule, sev, extra = "hook.suspicious", ("critical" if installers else "high"), "; looks malicious: " + ", ".join(why)
+        elif not installers:
+            continue  # maintainer-only scripts are inventoried (drift) but only malicious-looking ones are findings
         elif _LOCAL_CODE.search(cmd):
             rule, sev, extra = "hook.launcher", "medium", ""
         elif runner and runner.group(3).lstrip("@").split("@")[0].split("/")[-1] not in _BENIGN_RUNNERS:
@@ -742,9 +756,11 @@ def analyze_package_json(text: str, rel: str) -> Tuple[List[Finding], Facts]:
         else:
             continue
         found.append(Finding(
-            rule=rule, severity=sev, title="npm %s script runs a command on install%s" % (key, extra), path=rel,
-            line=_line_of(text, '"%s"' % key),
-            detail="Runs automatically when anyone runs npm install in this project. Install-time scripts are how npm worms spread.",
+            rule=rule, severity=sev,
+            title="npm %s script runs a command %s%s" % (key, "on install" if installers else "when the package is packed or published", extra),
+            path=rel, line=_line_of(text, '"%s"' % key),
+            detail=("Runs automatically on: %s. Install-time scripts are how npm worms spread." if installers else
+                    "Runs automatically on: %s. Not run for people who only install the package, but it runs for whoever publishes it.") % trigger,
             evidence=_short(cmd), tool=tool))
     return found, facts
 

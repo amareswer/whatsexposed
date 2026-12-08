@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from urllib.parse import quote
 from collections import Counter
 from typing import Dict, List
 
@@ -16,7 +18,9 @@ def _filter(findings: List[Finding], min_sev: str) -> List[Finding]:
 
 
 # Findings that mean "something relevant was NOT inspected". A scan with any of these is incomplete, whatever the severities say.
-COVERAGE_RULES = ("scan.config_skipped", "scan.truncated", "scan.unreadable_dir")
+# "Read" is not "analysed": a config that could not be parsed or whose analyser failed was not inspected for hooks or servers.
+COVERAGE_RULES = ("scan.config_skipped", "scan.truncated", "scan.unreadable_dir", "cfg.unparseable", "cfg.analyzer_error",
+                 "hook.unsupported_type")
 
 
 def coverage(findings: List[Finding]) -> Dict[str, object]:
@@ -87,7 +91,22 @@ _SARIF_LEVEL = {"critical": "error", "high": "error", "medium": "warning", "low"
 _SARIF_SCORE = {"critical": "9.5", "high": "8.0", "medium": "5.5", "low": "3.0", "info": "1.0"}
 
 
-def to_sarif(res: ScanResult, findings: List[Finding], min_sev: str = "info") -> str:
+def sarif_uri(path: str, scan_root: str, repo_root: str = "") -> str:
+    """A SARIF artifact URI: percent-encoded (a '#' or '?' in a file name must not become a fragment or query), and relative to
+    the repository root when one is given, because GitHub reads relative locations from the repository root, not the scanned folder."""
+    p = path.replace("\\", "/")
+    if repo_root:
+        try:
+            full = os.path.realpath(os.path.join(scan_root, path))
+            rel = os.path.relpath(full, os.path.realpath(repo_root))
+            if not rel.startswith(".."):
+                p = rel.replace(os.sep, "/")
+        except (OSError, ValueError):
+            pass
+    return quote(p, safe="/")
+
+
+def to_sarif(res: ScanResult, findings: List[Finding], min_sev: str = "info", repo_root: str = "") -> str:
     """SARIF 2.1.0. Uses only already-redacted Finding text, so no secret reaches the file."""
     shown = _filter(findings, min_sev)
     rules: Dict[str, dict] = {}
@@ -111,7 +130,7 @@ def to_sarif(res: ScanResult, findings: List[Finding], min_sev: str = "info") ->
             "properties": {"severity": f.severity, "tool": f.tool, "provider": f.provider, "evidence": f.evidence},
         }
         if f.path:
-            loc: dict = {"artifactLocation": {"uri": f.path.replace("\\", "/")}}
+            loc: dict = {"artifactLocation": {"uri": sarif_uri(f.path, res.root, repo_root)}}
             if f.line > 0:
                 loc["region"] = {"startLine": f.line}
             r["locations"] = [{"physicalLocation": loc}]

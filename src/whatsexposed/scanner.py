@@ -160,6 +160,9 @@ def _read(path: Path, rel: str, res: ScanResult) -> Optional[Tuple[str, os.stat_
         return None
     if not stat.S_ISREG(lst.st_mode):  # FIFOs, sockets and devices are never opened (a FIFO would block forever)
         res.skipped["special"] += 1
+        f = _skip_finding(rel, "it is a special file (pipe, socket or device), which is never opened")
+        if f:
+            res.findings.append(f)
         return None
     if lst.st_size > MAX_BYTES:
         res.skipped["too_large"] += 1
@@ -180,6 +183,9 @@ def _read(path: Path, rel: str, res: ScanResult) -> Optional[Tuple[str, os.stat_
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             res.skipped["special"] += 1
+            f = _skip_finding(rel, "it is a special file (pipe, socket or device), which is never opened")
+            if f:
+                res.findings.append(f)
             return None
         with os.fdopen(fd, "rb", closefd=False) as fh:
             data = fh.read(MAX_BYTES + 1)

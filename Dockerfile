@@ -13,6 +13,7 @@ COPY src ./src
 COPY tests ./tests
 COPY scripts ./scripts
 COPY docs ./docs
+COPY action.yml action_entry.py ./
 USER runner
 
 CMD ["python", "-m", "unittest", "discover", "-s", "tests", "-v"]

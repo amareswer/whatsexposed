@@ -47,7 +47,7 @@ of the exposure count and the revoke checklist. The file holds hashes, never sec
 | `level` | critical, high -> `error`; medium -> `warning`; low, info -> `note` |
 | `properties.security-severity` (rule) | critical 9.5, high 8.0, medium 5.5, low 3.0, info 1.0 (GitHub ranks alerts by it) |
 | `message.text` | finding title and detail |
-| `locations[0].physicalLocation` | `path` (relative) and `line` when known |
+| `locations[0].physicalLocation` | `path` and `line` when known. The path is percent-encoded (a `#` in a file name must not become a URI fragment) and, with `--repo-root DIR` (the Action passes the workspace), relative to the repository root, because GitHub resolves relative locations from the root and not from the folder you scanned. Without `--repo-root` it is relative to the scanned folder |
 | `partialFingerprints["whatsexposed/v1"]` | hash of rule, path and the secret fingerprint (or evidence). Stable when a line moves, so code scanning keeps one alert |
 | `properties` | `severity`, `tool`, `provider`, `evidence` (already redacted) |
 
@@ -81,9 +81,13 @@ and nothing is downloaded when it runs.
 | `fail-on` | `high` | Fail the job at or above this severity. |
 | `min-severity` | `low` | Hide findings below this in the SARIF file and summary. |
 | `baseline` | empty | A baseline file, to also report drift. |
+| `allowlist` | empty | An allowlist file accepting reviewed fixtures (see above). |
+| `require-complete` | `false` | `true` also fails the job when something relevant could not be inspected. |
 | `upload-sarif` | `true` | Upload to code scanning. Needs `security-events: write` and code scanning to be available (public repositories, or private ones with GitHub Advanced Security). Set `false` to only keep the file and the job summary. |
 | `sarif-file` | `whatsexposed.sarif` | Where the SARIF file is written. |
 | `category` | `whatsexposed` | Code scanning category. |
+
+The Action starts the scanner with `python3 -I` and a launcher script, never `python3 -m`: isolated mode keeps the scanned workspace (and `PYTHON*` variables) off the import path, so a `whatsexposed.py`, `json.py` or similar file in the repository being scanned cannot replace the scanner or the standard library. A test covers this.
 
 Outputs: `sarif-file` and `exit-code`. The job summary shows the text report. A repository you scan is untrusted input: the scan only
 reads files and never runs them, and text taken from them is redacted and has control characters and backticks removed before it

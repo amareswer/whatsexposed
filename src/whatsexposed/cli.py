@@ -44,6 +44,8 @@ def build_parser() -> argparse.ArgumentParser:
     fmt.add_argument("--json", action="store_true", help="machine-readable output")
     fmt.add_argument("--sarif", action="store_true", help="SARIF 2.1.0 output (GitHub code scanning and other tools)")
     s.add_argument("--baseline", metavar="FILE", help="also report drift against a saved baseline")
+    s.add_argument("--repo-root", metavar="DIR",
+                   help="with --sarif: write file locations relative to this repository root (GitHub resolves them from the root)")
     s.add_argument("--require-complete", action="store_true",
                    help="also exit 1 when relevant files could not be inspected (an incomplete scan is not a clean scan)")
     s.add_argument("--allowlist", metavar="FILE",
@@ -127,7 +129,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("error: cannot use allowlist: %s" % exc, file=sys.stderr)
             return 2
     if args.sarif:
-        out = to_sarif(res, findings, args.min_severity)
+        out = to_sarif(res, findings, args.min_severity, args.repo_root or "")
     elif args.json:
         out = to_json(res, findings, args.min_severity)
     else:
