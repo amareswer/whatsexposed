@@ -234,6 +234,17 @@ _CONFIG_EXT = (".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".properties",
 _CONFIG_NAMES = {".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile"}
 
 
+# Lockfiles list package names and integrity hashes ("verdaccio-htpasswd: 13.1.8(...)"): a key containing "auth" or "htpasswd"
+# there is a package name, not a labelled secret. Known token FORMATS are still checked in them.
+_LOCKFILES = {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "deno.lock", "poetry.lock",
+              "pipfile.lock", "uv.lock", "composer.lock", "cargo.lock", "gemfile.lock", "flake.lock", "packages.lock.json",
+              ".terraform.lock.hcl", "pubspec.lock", "podfile.lock", "mix.lock", "go.sum"}
+
+
+def _is_lockfile(rel: str) -> bool:
+    return rel.lower().rsplit("/", 1)[-1] in _LOCKFILES
+
+
 def _config_like(rel: str) -> bool:
     low = rel.lower()
     name = low.rsplit("/", 1)[-1]
@@ -272,7 +283,8 @@ def _analyze(rel: str, text: str, st: os.stat_result, res: ScanResult) -> None:
 
     cred_findings = scan_text(
         text, rel, sev, tool=kinds[0] if kinds else "",
-        assignments=bool(set(kinds) & {"cred_store", "env_file", "mcp_json", "claude_settings", "codex_toml"}) or _config_like(rel),
+        assignments=(bool(set(kinds) & {"cred_store", "env_file", "mcp_json", "claude_settings", "codex_toml"}) or _config_like(rel))
+        and not _is_lockfile(rel),
         netrc=rel.lower().endswith(".netrc"),
         pgpass=rel.lower().endswith(".pgpass"),
     )

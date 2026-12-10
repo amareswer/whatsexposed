@@ -9,7 +9,7 @@ from . import __version__
 from .baseline import diff, load_snapshot, make_snapshot, write_snapshot
 from .models import SEVERITIES, sev_rank
 from .allowlist import apply_allowlist, load_allowlist
-from .report import coverage, to_json, to_sarif, to_text
+from .report import coverage, exposure, to_json, to_sarif, to_text
 from .scanner import scan
 
 
@@ -48,6 +48,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="with --sarif: write file locations relative to this repository root (GitHub resolves them from the root)")
     s.add_argument("--require-complete", action="store_true",
                    help="also exit 1 when relevant files could not be inspected (an incomplete scan is not a clean scan)")
+    s.add_argument("--fail-on-credentials", action="store_true",
+                   help="also exit 1 when any credential is counted in the Exposure line, even low severity in a known "
+                        "credential store such as ~/.npmrc (fixtures and allowlisted values are not counted)")
     s.add_argument("--allowlist", metavar="FILE",
                    help="JSON file of reviewed fixtures to accept, by credential fingerprint and reason (see docs/OUTPUT.md)")
     s.add_argument("--min-severity", choices=SEVERITIES, default="info", help="hide findings below this level")
@@ -136,6 +139,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         out = to_text(res, findings, args.min_severity)
     sys.stdout.write(out)
     if args.require_complete and not coverage(findings)["complete"]:
+        return 1
+    if args.fail_on_credentials and exposure(findings)["credentials"] > 0:
         return 1
     return 1 if any(sev_rank(f.severity) >= sev_rank(args.fail_on) for f in findings) else 0
 

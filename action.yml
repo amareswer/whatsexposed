@@ -26,6 +26,11 @@ inputs:
   require-complete:
     description: Also fail when relevant files could not be inspected ("true" or "false").
     default: "false"
+  fail-on-credentials:
+    description: >-
+      "true" also fails the job when any credential is counted, even a low-severity one in a known credential store
+      (a token in ~/.npmrc, for example). Fixtures and allowlisted values are not counted.
+    default: "false"
   upload-sarif:
     description: >-
       Upload the SARIF file to GitHub code scanning. Needs `security-events: write` on the job, and code scanning
@@ -60,12 +65,14 @@ runs:
         INPUT_SARIF: ${{ inputs.sarif-file }}
         INPUT_ALLOWLIST: ${{ inputs.allowlist }}
         INPUT_REQUIRE_COMPLETE: ${{ inputs.require-complete }}
+        INPUT_FAIL_ON_CREDENTIALS: ${{ inputs.fail-on-credentials }}
       run: |
         set +e
         args=(scan "$INPUT_PATH" --min-severity "$INPUT_MIN" --fail-on "$INPUT_FAIL_ON")
         if [ -n "$INPUT_BASELINE" ]; then args+=(--baseline "$INPUT_BASELINE"); fi
         if [ -n "$INPUT_ALLOWLIST" ]; then args+=(--allowlist "$INPUT_ALLOWLIST"); fi
         if [ "$INPUT_REQUIRE_COMPLETE" = "true" ]; then args+=(--require-complete); fi
+        if [ "$INPUT_FAIL_ON_CREDENTIALS" = "true" ]; then args+=(--fail-on-credentials); fi
         # -I (isolated mode): ignore PYTHON* variables and keep the scanned workspace off sys.path, so a whatsexposed.py or
         # json.py in the repository being scanned cannot replace the scanner or the standard library. Never use `python3 -m`.
         export PYTHONDONTWRITEBYTECODE=1

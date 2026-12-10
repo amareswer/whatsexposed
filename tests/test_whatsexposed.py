@@ -1262,6 +1262,18 @@ class ReferenceAndEncryptedValueTests(Base):
         make_tree(self.root, {".claude/settings.json": hook_cfg("powershell -c \"iex $env:LOCAL_SETUP\"")})
         self.assertEqual(by_rule(scan(self.root), "hook.suspicious"), [])
 
+    def test_lockfile_package_names_are_not_labelled_secrets_but_tokens_in_them_still_are(self):
+        GHT = "ghp_" + "Qp7Lm2XnVb9TkRw4ZsYc6HdJ3uE8aGfNoMtK"
+        lock = "packages:\n  a:\n    dependencies:\n      verdaccio-htpasswd: 13.1.8(supports-color@10.2.2)\n      better-auth: 1.7.28(drizzle-kit@0.31.11)\n"
+        make_tree(self.root, {"pnpm-lock.yaml": lock, "package-lock.json": '{"x": {"auth": "Zr4Kq9TfWm2LbX7NpV8sYc3HdJ6uE1aG"}}',
+                              "sub/Cargo.lock": 'password = "Zr4Kq9TfWm2LbX7NpV8sYc3HdJ6uE1aG"\n'})
+        self.assertEqual(by_rule(scan(self.root), "cred.assigned_secret"), [])
+        make_tree(self.root, {"pnpm-lock.yaml": lock + "      leaked: %s\n" % GHT})
+        self.assertEqual([f.rule for f in scan(self.root).findings if f.rule.startswith("cred.")], ["cred.github_token"])
+        # paired: the same labelled value in an ordinary config file is still found
+        make_tree(self.root, {"config.yaml": "password: Zr4Kq9TfWm2LbX7NpV8sYc3HdJ6uE1aG\n"})
+        self.assertEqual(len(by_rule(scan(self.root), "cred.assigned_secret")), 1)
+
     def test_published_emulator_keys_are_not_secrets(self):
         key = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
         make_tree(self.root, {".env.template": "CONN=DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=%s;\n" % key})
@@ -1424,6 +1436,27 @@ class SecondReviewTests(Base):
             self.assertEqual(len(flagged), 1, by_uri.keys())
             self.assertIn("redacted", flagged[0])
             self.assertNotIn("locationRedacted", by_uri["plain/b.py"]["properties"])
+
+    def test_fail_on_credentials_fails_on_a_low_severity_stored_token_but_not_on_fixtures_or_nothing(self):
+        make_tree(self.root, {".npmrc": "//registry.npmjs.org/:_authToken=%s\n" % ("npm_" + "Xv3Bn8Mk2Qw7Lz5Rt9Yc4HdJ6uE1aGfNoPsA")})
+        os.chmod(os.path.join(self.root, ".npmrc"), 0o600)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["scan", self.root]), 0)  # low severity: the default gate does not fail
+            self.assertEqual(main(["scan", self.root, "--fail-on-credentials"]), 1)
+        clean = os.path.join(self.root, "clean")
+        make_tree(clean, {"a.py": "print(1)\n"})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["scan", clean, "--fail-on-credentials"]), 0)
+        fx = os.path.join(self.root, "fx")  # a test fixture is demoted and not counted
+        make_tree(fx, {"tests/t.py": 'K = "%s"\n' % ("ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij")})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["scan", fx, "--fail-on-credentials"]), 0)
+
+    def test_action_exposes_fail_on_credentials(self):
+        with open(os.path.join(self.ROOT, "action.yml")) as fh:
+            text = fh.read()
+        self.assertIn("  fail-on-credentials:", text)
+        self.assertIn("--fail-on-credentials", text)
 
     # 5. every Claude hook type
     def _hook(self, handler, event="PostToolUse"):

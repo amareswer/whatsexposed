@@ -20,6 +20,9 @@
 `--min-severity` only hides findings in the list; it does not change the exit code, the Exposure line, the summary or the response
 checklist, which always cover ALL findings (`findings_total` vs `findings_shown` in JSON). `--fail-on` sets the exit-code threshold.
 `--require-complete` also exits 1 when the scan could not inspect something relevant (see Coverage).
+`--fail-on-credentials` also exits 1 when the Exposure line counts any credential. A token in a known credential store (`~/.npmrc`,
+`~/.aws/credentials`) is `low` severity by design, so `--fail-on high` alone exits 0 for it; this flag is the way to fail on it.
+Fixtures (`test`, `example`, `client` context) and allowlisted values are not counted.
 
 ## Coverage
 
@@ -83,6 +86,7 @@ and nothing is downloaded when it runs.
 | `baseline` | empty | A baseline file, to also report drift. |
 | `allowlist` | empty | An allowlist file accepting reviewed fixtures (see above). |
 | `require-complete` | `false` | `true` also fails the job when something relevant could not be inspected. |
+| `fail-on-credentials` | `false` | `true` also fails the job when any credential is counted, even a low-severity one in a known credential store. |
 | `upload-sarif` | `true` | Upload to code scanning. Needs `security-events: write` and code scanning to be available (public repositories, or private ones with GitHub Advanced Security). Set `false` to only keep the file and the job summary. |
 | `sarif-file` | `whatsexposed.sarif` | Where the SARIF file is written. |
 | `category` | `whatsexposed` | Code scanning category. |

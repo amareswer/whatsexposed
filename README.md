@@ -80,7 +80,7 @@ Formats, exit codes, the SARIF mapping and the JSON schema are in [docs/OUTPUT.m
 Real output on a synthetic "compromised" project (fake tokens):
 
 ```
-whatsexposed 0.1.11  (read-only, offline; secrets are never printed in full)
+whatsexposed 0.1.12  (read-only, offline; secrets are never printed in full)
 Root: /tmp/demo [full tree walk]
 Scanned 6 files
 Exposure: 3 credential(s) (anthropic 1, github 1, unknown 1) | 1 file(s) readable by other users | 2 auto-running entries
@@ -235,11 +235,12 @@ python -m whatsexposed scan PATH --json          # machine-readable (schema: doc
 python -m whatsexposed scan PATH --sarif         # SARIF 2.1.0 for code scanning
 python -m whatsexposed scan PATH --allowlist ok.json   # accept reviewed fixtures (fingerprint + reason)
 python -m whatsexposed scan PATH --require-complete    # also fail when something could not be inspected
+python -m whatsexposed scan PATH --fail-on-credentials # also fail on any counted credential (a token in ~/.npmrc is low severity)
 python -m whatsexposed baseline PATH --out base.json
 python -m whatsexposed scan PATH --baseline base.json   # also report drift
 ```
 
-Exit code: `0` nothing at or above `--fail-on` (default `high`), `1` findings (or, with `--require-complete`, an incomplete scan), `2` usage error.
+Exit code: `0` nothing at or above `--fail-on` (default `high`), `1` findings (or, with `--require-complete`, an incomplete scan; with `--fail-on-credentials`, any counted credential), `2` usage error.
 `--min-severity` only changes which findings are listed: the Exposure line, the summary and the response checklist always cover all findings.
 
 ## What it checks
