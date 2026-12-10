@@ -91,9 +91,14 @@ _SARIF_LEVEL = {"critical": "error", "high": "error", "medium": "warning", "low"
 _SARIF_SCORE = {"critical": "9.5", "high": "8.0", "medium": "5.5", "low": "3.0", "info": "1.0"}
 
 
-def sarif_uri(path: str, scan_root: str, repo_root: str = "") -> str:
-    """A SARIF artifact URI: percent-encoded (a '#' or '?' in a file name must not become a fragment or query), and relative to
-    the repository root when one is given, because GitHub reads relative locations from the repository root, not the scanned folder."""
+def sarif_location(path: str, scan_root: str, repo_root: str = "") -> "tuple[str, bool]":
+    """(percent-encoded artifact URI, exact). Relative to the repository root when one is given, because GitHub reads relative
+    locations from the repository root, not the scanned folder; percent-encoded so a '#' or '?' in a file name cannot become a
+    fragment or query.
+
+    `exact` is False when the final path contains something redaction changes (a token in a directory name above the scanned
+    folder). The redacted path then does not point at the file, but the real one must not be written into the file, and GitHub
+    shows only results that have a location, so the redacted path is kept and the result is marked."""
     p = path.replace("\\", "/")
     if repo_root:
         try:
@@ -103,7 +108,13 @@ def sarif_uri(path: str, scan_root: str, repo_root: str = "") -> str:
                 p = rel.replace(os.sep, "/")
         except (OSError, ValueError):
             pass
-    return quote(p, safe="/")
+    safe = clean_text(p)
+    # A path redacted earlier (the scanner redacts names when it creates a finding) already carries the marker.
+    return quote(safe, safe="/"), safe == p and "[redacted" not in p
+
+
+def sarif_uri(path: str, scan_root: str, repo_root: str = "") -> str:
+    return sarif_location(path, scan_root, repo_root)[0]
 
 
 def to_sarif(res: ScanResult, findings: List[Finding], min_sev: str = "info", repo_root: str = "") -> str:
@@ -130,10 +141,14 @@ def to_sarif(res: ScanResult, findings: List[Finding], min_sev: str = "info", re
             "properties": {"severity": f.severity, "tool": f.tool, "provider": f.provider, "evidence": f.evidence},
         }
         if f.path:
-            loc: dict = {"artifactLocation": {"uri": sarif_uri(f.path, res.root, repo_root)}}
+            uri, exact = sarif_location(f.path, res.root, repo_root)
+            loc: dict = {"artifactLocation": {"uri": uri}}
             if f.line > 0:
                 loc["region"] = {"startLine": f.line}
             r["locations"] = [{"physicalLocation": loc}]
+            if not exact:
+                r["properties"]["locationRedacted"] = ("the path contains a credential-looking name, so it is redacted here "
+                                                       "and does not point at the real file")
         results.append(r)
     doc = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",

@@ -40,7 +40,12 @@ _IN_CONTAINMENT_STEP = ("mcp.suspicious", "mcp.shell_wrapper", "mcp.auto_approve
 def build_checklist(findings: List[Finding]) -> List[Dict]:
     steps: List[Dict] = []
 
-    auto = [f for f in findings if f.rule.startswith(AUTO_RULES) and sev_rank(f.severity) >= sev_rank("high")]
+    auto_all = [f for f in findings if f.rule.startswith(AUTO_RULES) and sev_rank(f.severity) >= sev_rank("high")]
+    # Containment guidance rests on evidence of malicious behaviour (a "suspicious" rule or critical severity), not on the
+    # mere fact that something runs automatically. A launcher, an HTTP hook or a new hook is a review item: the scanner
+    # knows it runs, not that it is harmful.
+    auto = [f for f in auto_all if f.severity == "critical" or ".suspicious" in f.rule or f.rule == "env.injection"]
+    review = [f for f in auto_all if f not in auto]
 
     by_provider: "OrderedDict[str, List[Finding]]" = OrderedDict()
     for f in findings:
@@ -83,8 +88,8 @@ def build_checklist(findings: List[Finding]) -> List[Dict]:
             })
     if auto:
         steps.append({
-            "title": "Remove or review the auto-running entries",
-            "why": "If any of these is malicious it can capture the replacement credentials you create next.",
+            "title": "Remove the suspicious auto-running entries",
+            "why": "These look malicious: they can capture the replacement credentials you create next.",
             "items": ["%s: %s" % (f.path, f.title) for f in auto],
         })
         if cred_items:
@@ -94,6 +99,15 @@ def build_checklist(findings: List[Finding]) -> List[Dict]:
                        "a clean device. Never create them on the suspect machine before that.",
                 "items": ["Re-create each revoked credential, then update the services that used it."],
             })
+
+    if review:
+        steps.append({
+            "title": "Review the automatic executions",
+            "why": "These run without a prompt. Nothing here shows malicious behaviour (this scanner only knows they run), "
+                   "so no containment is advised: confirm each is expected and comes from a source you trust. If one is "
+                   "not, treat it as a compromise and start from the isolate step.",
+            "items": ["%s: %s" % (f.path, f.title) for f in review],
+        })
 
     mcp = [f for f in findings if f.rule.startswith("mcp.") and not (f.rule in _IN_CONTAINMENT_STEP and sev_rank(f.severity) >= sev_rank("high"))]
     if mcp:

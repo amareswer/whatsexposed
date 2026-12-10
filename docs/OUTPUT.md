@@ -47,7 +47,7 @@ of the exposure count and the revoke checklist. The file holds hashes, never sec
 | `level` | critical, high -> `error`; medium -> `warning`; low, info -> `note` |
 | `properties.security-severity` (rule) | critical 9.5, high 8.0, medium 5.5, low 3.0, info 1.0 (GitHub ranks alerts by it) |
 | `message.text` | finding title and detail |
-| `locations[0].physicalLocation` | `path` and `line` when known. The path is percent-encoded (a `#` in a file name must not become a URI fragment) and, with `--repo-root DIR` (the Action passes the workspace), relative to the repository root, because GitHub resolves relative locations from the root and not from the folder you scanned. Without `--repo-root` it is relative to the scanned folder |
+| `locations[0].physicalLocation` | `path` and `line` when known. The path is percent-encoded (a `#` in a file name must not become a URI fragment) and, with `--repo-root DIR` (the Action passes the workspace), relative to the repository root, because GitHub resolves relative locations from the root and not from the folder you scanned. Without `--repo-root` it is relative to the scanned folder. If the final path still contains something redaction would change (a token in a directory name above the scanned folder), the redacted path is written instead (GitHub shows only results that have a location) and `properties.locationRedacted` says it does not point at the real file |
 | `partialFingerprints["whatsexposed/v1"]` | hash of rule, path and the secret fingerprint (or evidence). Stable when a line moves, so code scanning keeps one alert |
 | `properties` | `severity`, `tool`, `provider`, `evidence` (already redacted) |
 
