@@ -22,6 +22,10 @@ PLACEHOLDER_STRICT = re.compile(
     r"(example|x{6,}|placeholder|changeme|dummy|fake|invalid|redacted|<[^>\n]{0,200}>|\*{4,}|\.{3,}|\$\{|\{\{)", re.I
 )
 
+# Public, documented emulator keys (Azurite, the Cosmos DB emulator): published in the vendors' docs, so not secrets.
+PUBLIC_EMULATOR_KEYS = ("Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw",
+                        "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw")
+
 # (rule, provider, label, regex). Order matters: earlier patterns win overlapping spans.
 PATTERNS = [
     ("cred.anthropic_key", "anthropic", "Anthropic API key", re.compile(r"sk-ant-[A-Za-z0-9_\-]{20,}")),
@@ -289,7 +293,30 @@ def _entropy(s: str) -> float:
     return -sum((c / n) * math.log(c / n, 2) for c in counts.values())
 
 
+# Values that are encrypted or are references to a secret, not the secret: SOPS (ENC[AES256_GCM,...]), Jasypt (ENC(...)),
+# Ansible Vault ($ANSIBLE_VAULT;), 1Password (op://), helmfile/vals (ref+...), and "scheme:" references to secret managers.
+_ENCRYPTED_OR_REF = re.compile(
+    r"(?i)^(?:ENC\[|ENC\(|\$ANSIBLE_VAULT;|op://|ref\+|refs?://|vault:|sops:|aws-?(?:ssm|sm|secretsmanager):|gcp-?sm:|azure-?kv:|"
+    r"secretref:|keyvault:|secret://|kms:|-----BEGIN PGP MESSAGE)")
+# A property/index/call expression in code or IaC (`random_password.db[0].result`, `sys.argv[11]`, `var.password`, `config.get()`), not a literal.
+_EXPRESSION = re.compile(
+    r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[[^\]\s]{0,24}\])+(?:\([^)]{0,40}\))?$|^[A-Za-z_]\w*\([^)]{0,40}\)$")
+_EXPR_ROOTS = ("var", "local", "module", "data", "self", "this", "args", "argv", "env", "config", "settings", "secrets",
+               "vars", "inputs", "steps", "github", "context", "each", "count", "os", "sys", "process", "params", "opts")
+
+
+def _is_reference_or_expression(val: str) -> bool:
+    if _ENCRYPTED_OR_REF.match(val):
+        return True
+    if _EXPRESSION.match(val):
+        root = re.split(r"[.\[(]", val, 1)[0].lower()
+        return "[" in val or "(" in val or root in _EXPR_ROOTS
+    return False
+
+
 def _looks_like_secret_value(val: str) -> bool:
+    if _is_reference_or_expression(val):
+        return False
     if PLACEHOLDER.search(val):
         return False
     if val.startswith(("http://", "https://", "/", ".", "~")):
@@ -301,6 +328,8 @@ def _looks_like_secret_value(val: str) -> bool:
     if re.match(r"(?i)(?:env|secret|vault|ssm|file)\(", val) or re.search(r"(?i)process\.env|os\.environ|getenv\(|ENV\[", val):
         return False  # a reference to where the secret lives, not the secret
     if re.search(r"\d{4}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2}", val) or "!=" in val:  # timestamps and selectors
+        return False
+    if re.fullmatch(r"[A-Za-z0-9_.\-]+:\d{2,5}", val):  # host:port (registry:5000), not a credential
         return False
     if re.fullmatch(r"[A-Z][A-Z0-9_]{4,}", val):  # an environment variable NAME (e.g. MY_API_TOKEN), not a secret
         return False
@@ -352,6 +381,15 @@ def _example_context(text: str, start: int, end: int) -> bool:
     if text[start - 1: start] == "<" and text[end: end + 1] == ">":
         return True
     return bool(_EXAMPLE_CTX.search(text[max(0, start - 30): start]))
+
+
+# Only the Firebase client config file formats are treated as client-side. A variable called `apiKey` or a Maps URL proves
+# nothing about how a Google key is restricted, so those stay as reported. Whether a key is restricted is unknown offline.
+_CLIENT_KEY_FILES = ("google-services.json", "googleservice-info.plist")
+
+
+def _is_client_google_key(relpath: str, text: str, start: int) -> bool:
+    return relpath.lower().endswith(_CLIENT_KEY_FILES)
 
 
 def _jwt_role_is_service_role(token: str) -> bool:
@@ -424,6 +462,8 @@ def scan_text(
                 continue  # a header string in code (e.g. a PEM parser or a regex), not an actual key block
             if rule == "cred.supabase_service_role" and not _jwt_role_is_service_role(m.group(0)):
                 continue  # an anon/other JWT is not a secret
+            if any(k in m.group(0) for k in PUBLIC_EMULATOR_KEYS):
+                continue
             if rule == "cred.slack_token" and not re.search(r"\d{6,}", m.group(0)):
                 continue  # real Slack tokens carry long numeric ids; "xoxb-fake-invalid-123" does not
             if rule != "cred.private_key" and _example_context(text, m.start(), m.end()):
@@ -447,6 +487,11 @@ def scan_text(
                 fingerprint=fingerprint(secret),
             )
             found._synthetic = rule != "cred.private_key" and looks_synthetic(secret)  # transient: never serialised
+            if rule == "cred.google_api_key" and _is_client_google_key(relpath, text, m.start()):
+                found.context = "client"
+                if found.severity in ("critical", "high"):
+                    found.severity = "medium"
+                found.title += " (Firebase client config: Firebase treats these keys as public identifiers, but this scanner cannot tell whether this key is restricted; check the Google console)"
             findings.append(found)
 
     # Shapes that are distinctive in any file: a password inside a URL, and an Authorization: Bearer header.

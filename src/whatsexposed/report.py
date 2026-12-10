@@ -45,7 +45,7 @@ def exposure(findings: List[Finding]) -> Dict[str, object]:
         "credentials_by_provider": {k: len(v) for k, v in sorted(by_provider.items())},
         "files_readable_by_others": len([f for f in findings if f.rule == "perm.loose"]),
         "auto_running_entries": len([f for f in findings if f.rule.startswith(("hook.", "task.", "env.")) and sev_rank(f.severity) >= sev_rank("medium")]),
-        "test_fixture_findings": len([f for f in findings if f.context in ("test", "example")]),
+        "test_fixture_findings": len([f for f in findings if f.context in ("test", "example", "client")]),
         "accepted_findings": len([f for f in findings if f.context == "allowed"]),
     }
 

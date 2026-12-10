@@ -80,7 +80,7 @@ Formats, exit codes, the SARIF mapping and the JSON schema are in [docs/OUTPUT.m
 Real output on a synthetic "compromised" project (fake tokens):
 
 ```
-whatsexposed 0.1.8  (read-only, offline; secrets are never printed in full)
+whatsexposed 0.1.9  (read-only, offline; secrets are never printed in full)
 Root: /tmp/demo [full tree walk]
 Scanned 6 files
 Exposure: 3 credential(s) (anthropic 1, github 1, unknown 1) | 1 file(s) readable by other users | 2 auto-running entries
@@ -307,7 +307,7 @@ site on loopback inside the container; the code under test is never pointed at a
   Unicode in README/docs/source code (Trojan Source). The heuristics for labelled, URL and Bearer values require a letter
   and a digit and reject identifier-shaped values, so letters-only passwords and passphrases are missed on purpose.
 - Login-persistence checks are conservative on purpose: `eval` and inline `python -c` / `node -e` alone are not flagged in startup files (they are routine there), cron jobs, Python `.pth` files and system-wide (root) launch daemons are not read, and they have not been tested against real machines.
-- Codex `config.toml` is parsed as real TOML: `tomllib` on Python 3.11+, and a small bundled parser (checked against `tomllib` in the tests) on 3.9 and 3.10. A file that does not parse is reported as a coverage gap, not skipped silently.
+- Codex `config.toml` is parsed as real TOML: `tomllib` on Python 3.11+, and a vendored, unmodified copy of `tomli` (the MIT-licensed parser `tomllib` came from, in `src/whatsexposed/_vendor`) on 3.9 and 3.10. A file that does not parse is reported as a coverage gap, not skipped silently.
 - Hook formats for Gemini CLI, Cursor and Codex (`notify`, hooks) follow each tool's documentation and are tested on fixtures, not on configs from real installs. Hooks shipped by Gemini extensions and Codex managed (`requirements.toml`) hooks are not detected yet.
 - Text taken from a scanned file (hook commands, MCP names, file names) is scrubbed with a deliberately aggressive
   backstop before it is shown or saved: secret-named flags and query parameters, long random-looking strings and

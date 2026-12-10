@@ -256,7 +256,13 @@ _HOOK_TRUST_NOTE = ("Hooks run without a per-hook prompt. In interactive Claude 
                     "workspace trust dialog is accepted; non-interactive (-p) and SDK sessions have no such dialog.")
 
 
-def _claude_hook(h: Dict[str, Any], event: str, rel: str, text: str, tool: str, facts: Facts) -> List[Finding]:
+def _handler_id(event: str, matcher: str, h: Dict[str, Any]) -> str:
+    """Identity of a whole hook handler for drift: event, matcher and every field of the handler (URL, headers, allowed env
+    vars, timeout, ...). Only a hash is stored, so header values (which may be secrets) never reach a baseline."""
+    return _sha(json.dumps({"event": event, "matcher": matcher, "handler": h}, sort_keys=True, default=str))
+
+
+def _claude_hook(h: Dict[str, Any], event: str, rel: str, text: str, tool: str, facts: Facts, matcher: str = "") -> List[Finding]:
     """One Claude Code hook handler. Documented types: command (runs a shell command), http (sends the event data to a URL),
     mcp_tool (calls a tool on a configured MCP server), prompt and agent (run a model). Anything else is reported, not skipped."""
     htype = h.get("type", "command") if isinstance(h.get("type", "command"), str) else "?"
@@ -265,7 +271,7 @@ def _claude_hook(h: Dict[str, Any], event: str, rel: str, text: str, tool: str, 
         cmd = h.get("command")
         if not isinstance(cmd, str) or not cmd.strip():
             return []
-        facts["hooks"][_sha(event + "|" + cmd)] = "%s: %s" % (ev, _short(cmd, 80))
+        facts["hooks"][_handler_id(event, matcher, h)] = "%s: %s" % (ev, _short(cmd, 80))
         why = suspicious_reasons(cmd)
         if why:
             rule, sev = "hook.suspicious", "critical"
@@ -280,11 +286,18 @@ def _claude_hook(h: Dict[str, Any], event: str, rel: str, text: str, tool: str, 
         url = h.get("url")
         if not isinstance(url, str) or not url.strip():
             return []
-        parts = urlsplit(url)
-        host = (parts.hostname or "").lower()
+        try:
+            parts = urlsplit(url)
+            host = (parts.hostname or "").lower()
+            scheme = parts.scheme.lower()
+        except ValueError:  # e.g. an unbalanced '[' in the host: report it as an unparseable destination, never skip it
+            host, scheme = "", ""
         local = host in _LOCAL_HOSTS
-        facts["hooks"][_sha("http|%s|%s" % (event, url))] = "%s: http -> %s" % (ev, _short(host or url, 60))
-        plain = parts.scheme.lower() == "http" and not local
+        hdrs = h.get("headers")
+        hdr_names = sorted(clean_text(str(k))[:30] for k in hdrs) if isinstance(hdrs, dict) else []
+        facts["hooks"][_handler_id(event, matcher, h)] = "%s: http -> %s%s" % (
+            ev, _short(host or url, 60), " (headers: %s)" % ", ".join(hdr_names[:5]) if hdr_names else "")
+        plain = scheme == "http" and not local
         sev = "high" if plain or not host else ("low" if local else "medium")
         env_vars = [str(v) for v in _list(h.get("allowedEnvVars")) if isinstance(v, str)]
         return [Finding(
@@ -298,20 +311,20 @@ def _claude_hook(h: Dict[str, Any], event: str, rel: str, text: str, tool: str, 
             evidence=_short(url), tool=tool)]
     if htype == "mcp_tool":
         server, tname = str(h.get("server", "?")), str(h.get("tool", "?"))
-        facts["hooks"][_sha("mcp_tool|%s|%s|%s" % (event, server, tname))] = "%s: mcp_tool %s/%s" % (ev, _short(server, 30), _short(tname, 30))
+        facts["hooks"][_handler_id(event, matcher, h)] = "%s: mcp_tool %s/%s" % (ev, _short(server, 30), _short(tname, 30))
         return [Finding(rule="hook.mcp_tool", severity="medium",
                         title="Agent hook calls an MCP tool automatically (%s)" % event, path=rel, line=_line_of(text, tname),
                         detail="Calls tool %s on MCP server %s with no prompt. " % (_short(tname, 40), _short(server, 40)) + _HOOK_TRUST_NOTE,
                         evidence=_short("%s/%s" % (server, tname)), tool=tool)]
     if htype in ("prompt", "agent"):
         body = h.get("prompt") if isinstance(h.get("prompt"), str) else ""
-        facts["hooks"][_sha("%s|%s|%s" % (htype, event, body))] = "%s: %s hook" % (ev, htype)
+        facts["hooks"][_handler_id(event, matcher, h)] = "%s: %s hook" % (ev, htype)
         return [Finding(rule="hook.model", severity="medium",
                         title="Agent hook runs a model %s automatically (%s)" % (htype, event), path=rel,
                         line=_line_of(text, body) if body else 0,
                         detail="A %s hook sends the event to a model and acts on the answer. " % htype + _HOOK_TRUST_NOTE,
                         evidence=_short(body), tool=tool)]
-    facts["hooks"][_sha("other|%s|%s" % (event, json.dumps(h, sort_keys=True, default=str)))] = "%s: unsupported hook type %s" % (ev, _short(htype, 30))
+    facts["hooks"][_handler_id(event, matcher, h)] = "%s: unsupported hook type %s" % (ev, _short(htype, 30))
     return [Finding(rule="hook.unsupported_type", severity="medium",
                     title="Agent hook has a type this scanner does not understand (%s: %s), so it was NOT analysed" % (ev, _short(htype, 30)),
                     path=rel, detail="Inspect it by hand. " + _HOOK_TRUST_NOTE, tool=tool)]
@@ -328,9 +341,18 @@ def analyze_claude_settings(text: str, rel: str) -> Tuple[List[Finding], Facts]:
     if isinstance(hooks, dict):
         for event, matchers in hooks.items():
             for m in _list(matchers):
+                matcher = str(m.get("matcher", "")) if isinstance(m, dict) else ""
                 for h in _list(m.get("hooks") if isinstance(m, dict) else None):
-                    if isinstance(h, dict):
-                        found.extend(_claude_hook(h, str(event), rel, text, tool, facts))
+                    if not isinstance(h, dict):
+                        continue
+                    try:
+                        found.extend(_claude_hook(h, str(event), rel, text, tool, facts, matcher))
+                    except Exception as exc:  # one malformed handler must not hide the hooks next to it
+                        facts["hooks"][_handler_id(str(event), matcher, h)] = "%s: unanalysed hook" % _short(str(event), 40)
+                        found.append(Finding(
+                            "cfg.analyzer_error", "medium",
+                            "Could not interpret one %s hook (%s); the other hooks in this file were still analysed. Review it by hand" % (
+                                _short(str(event), 40), type(exc).__name__), rel, tool=tool))
     # Other settings keys that make Claude Code run a command by itself (helpers and the status line).
     status = data.get("statusLine")
     helpers = [(k, data.get(k)) for k in ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper")]
