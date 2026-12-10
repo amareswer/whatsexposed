@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import posixpath
 import plistlib
 import re
 import stat
@@ -61,6 +62,37 @@ def _inside(root_real: str, path: Path) -> bool:
     return real == root_real or real.startswith(root_real + os.sep)
 
 
+def _python_startup_files(full: str, name: str) -> List[str]:
+    """`.pth`, `sitecustomize.py` and `usercustomize.py` directly inside a site-packages folder, which the walk otherwise
+    skips (it is huge and holds third-party code). Python runs these at every start, so they are the part worth reading.
+    For a virtualenv the site-packages folder is found under lib/pythonX.Y or Lib. Names are relative to `full`'s parent."""
+    sites: List[str] = []
+    if name in catalog.PY_SITE_DIRS:
+        sites.append(name)
+    elif name in (".venv", "venv"):
+        for lib in ("lib", "Lib"):
+            base = os.path.join(full, lib)
+            try:
+                subs = sorted(e.name for e in os.scandir(base) if e.is_dir(follow_symlinks=False))
+            except OSError:
+                continue
+            for sub in subs:
+                if sub.startswith("python") or lib == "Lib":
+                    sites.append(posixpath.join(name, lib, sub, "site-packages") if lib != "Lib" else posixpath.join(name, "Lib", "site-packages"))
+            if lib == "Lib":
+                break
+    out: List[str] = []
+    parent = os.path.dirname(full)
+    for site in dict.fromkeys(sites):
+        try:
+            names = sorted(e.name for e in os.scandir(os.path.join(parent, site)) if not e.is_dir(follow_symlinks=False))
+        except OSError:
+            continue
+        out.extend(posixpath.join(site, n) for n in names
+                   if n.lower().endswith(".pth") or n.lower() in catalog.PY_STARTUP_NAMES)
+    return out
+
+
 def _iter_tree(root: Path, res: ScanResult) -> Iterator[Tuple[Path, str]]:
     def onerror(err: OSError) -> None:
         res.skipped["unreadable_dir"] += 1
@@ -89,9 +121,12 @@ def _iter_tree(root: Path, res: ScanResult) -> Iterator[Tuple[Path, str]]:
                 is_dir = False
             (dirnames if is_dir else filenames).append(e.name)
         kept = []
+        extra: List[str] = []  # Python startup files inside directories that are otherwise skipped
         for d in dirnames:
             full = os.path.join(dirpath, d)
             if d in SKIP_DIRS:
+                if not os.path.islink(full):
+                    extra.extend(_python_startup_files(full, d))
                 continue
             if os.path.islink(full):
                 res.skipped["symlink"] += 1
@@ -103,6 +138,8 @@ def _iter_tree(root: Path, res: ScanResult) -> Iterator[Tuple[Path, str]]:
                         detail="An attacker can hide persistence behind a link. Inspect the target by hand, or scan it directly."))
                 continue
             kept.append(d)
+        for x in sorted(extra):  # paths relative to this directory
+            yield Path(dirpath) / x, Path(dirpath, x).relative_to(root).as_posix()
         for f in sorted(filenames):
             count += 1
             if count > MAX_FILES:

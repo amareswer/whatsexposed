@@ -89,7 +89,16 @@ HOME_GLOBS = (
     "Library/LaunchAgents/*.plist",
     ".config/autostart/*.desktop",
     ".config/systemd/user/*.service",
+) + tuple(
+    "%s/%s" % (site, pat)
+    for site in (".local/lib/python*/site-packages",              # Linux user site
+                 "Library/Python/*/lib/python/site-packages",     # macOS user site
+                 "AppData/Roaming/Python/Python*/site-packages",  # Windows user site
+                 ".venv/lib/python*/site-packages", "venv/lib/python*/site-packages")
+    for pat in ("*.pth", "sitecustomize.py", "usercustomize.py")
 )
+PY_SITE_DIRS = ("site-packages", "dist-packages")
+PY_STARTUP_NAMES = ("sitecustomize.py", "usercustomize.py")
 
 
 def classify(rel: str) -> List[str]:
@@ -117,6 +126,10 @@ def classify(rel: str) -> List[str]:
         kinds.append("autostart")
     if parent == "user" and grand == "systemd" and name.endswith(".service"):
         kinds.append("systemd_user")
+    if name.endswith(".pth") and parent in PY_SITE_DIRS:
+        kinds.append("python_pth")
+    if name in PY_STARTUP_NAMES:
+        kinds.append("python_startup")
     if name == "package.json":
         kinds.append("package_json")
     if parent == ".codex" and name == "hooks.json":

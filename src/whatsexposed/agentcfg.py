@@ -833,6 +833,77 @@ def analyze_shell_rc(text: str, rel: str) -> Tuple[List[Finding], Facts]:
     return found, facts
 
 
+# ---------------------------------------------------------------- Python startup code: .pth files, sitecustomize.py, usercustomize.py
+# Python runs these on EVERY interpreter start, before any user code: a `.pth` line that begins with `import` is executed by
+# `site`, and `sitecustomize` / `usercustomize` are imported if found. That makes them a persistence and theft route that
+# survives uninstalling the package that planted it. Legitimate ones are tiny (editable-install finders, namespace packages,
+# virtualenv bootstraps), so only code that decodes-and-executes, opens a connection or starts a process is reported.
+_PY_DECODE = re.compile(r"\b(b64decode|b64encode|decodebytes|a85decode|b85decode|zlib|marshal|lzma|bz2|fromhex|unhexlify|codecs\.decode|rot13)\b")
+_PY_EXEC = re.compile(r"\b(exec|eval|compile)\s*\(|\bpickle\.loads?\b|\bmarshal\.loads?\b")
+_PY_NET = re.compile(r"\b(urlopen|urllib|http\.client|httplib|requests\.|httpx|aiohttp|socket|ftplib|smtplib|telnetlib|paramiko)\b")
+_PY_PROC = re.compile(r"\b(subprocess|os\.system|os\.popen|os\.exec[lv]p?e?|pty\.spawn|Popen|check_output|ctypes)\b")
+_PY_ROUTINE_PTH = re.compile(r"^import\s+(__editable__|_virtualenv|_distutils_hack|distutils-precedence|pywin32_bootstrap|coverage\b)")
+
+
+def _py_startup_reasons(code: str, oneliner: bool) -> List[str]:
+    """Why Python startup code looks malicious. A one-liner in a .pth never needs a network or a process; a whole
+    sitecustomize.py may use either alone (proxy and certificate setup is common), so it needs a combination."""
+    why = [r for r in suspicious_reasons(code) if r != "uses eval"]
+    ex, dec, net, proc = (bool(rx.search(code)) for rx in (_PY_EXEC, _PY_DECODE, _PY_NET, _PY_PROC))
+    if ex and dec:
+        why.append("decodes a payload and executes it")
+    if net and (proc or ex) or (oneliner and net):
+        why.append("opens a network connection")
+    if proc and (oneliner or ex):
+        why.append("starts a process")
+    return list(dict.fromkeys(why))
+
+
+def analyze_python_pth(text: str, rel: str) -> Tuple[List[Finding], Facts]:
+    facts, found = _new_facts(), []  # type: Facts, List[Finding]
+    for i, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        executed = bool(re.match(r"import[ \t]", raw))  # exactly what `site` executes: a line starting with `import` + space/tab
+        if executed:
+            why = _py_startup_reasons(line, oneliner=True)
+            if not _PY_ROUTINE_PTH.match(line) or why:
+                facts["hooks"][_sha("pth|" + line)] = "python startup (.pth): " + _short(line, 80)
+            if why:
+                found.append(Finding("hook.suspicious", "critical",
+                                     "A .pth file runs code every time Python starts; it looks malicious: " + ", ".join(why),
+                                     rel, line=i, evidence=_short(line), tool="python",
+                                     detail="`site` executes .pth lines that start with `import`, in every Python process, before your code. "
+                                            "It survives removing the package that planted it."))
+            elif _PY_EXEC.search(line) or len(line) > 2000:
+                found.append(Finding("hook.launcher", "high",
+                                     "A .pth file runs %s every time Python starts" % (
+                                         "dynamically built code" if _PY_EXEC.search(line) else "a very long (likely obfuscated) line"),
+                                     rel, line=i, evidence=_short(line), tool="python",
+                                     detail="Normal .pth lines are short imports. Check which package installed this file."))
+        elif _TEMP_LOCATION.search(line):
+            found.append(Finding("hook.launcher", "high", "A .pth file adds a temporary or shared folder to every Python's import path",
+                                 rel, line=i, evidence=_short(line), tool="python",
+                                 detail="Code placed in that folder is imported by any Python program that runs as this user."))
+    return found, facts
+
+
+def analyze_python_startup(text: str, rel: str) -> Tuple[List[Finding], Facts]:
+    """sitecustomize.py / usercustomize.py: imported at every interpreter start when they are on the import path."""
+    facts, found = _new_facts(), []  # type: Facts, List[Finding]
+    code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    facts["hooks"][_sha("pystartup|" + code)] = "python startup file: " + _short(posixpath.basename(rel), 40)
+    why = _py_startup_reasons(code, oneliner=False)
+    if why:
+        found.append(Finding("hook.suspicious", "critical",
+                             "%s runs at every Python start and looks malicious: %s" % (posixpath.basename(rel), ", ".join(why)),
+                             rel, line=_line_of(text, next((l for l in code.splitlines() if l.strip()), "")), evidence=_short(code.strip().splitlines()[0] if code.strip() else ""),
+                             tool="python",
+                             detail="Python imports this file before any program code. It survives removing the package that planted it."))
+    return found, facts
+
+
 def analyze_launch_agent(text: str, rel: str) -> Tuple[List[Finding], Facts]:
     """macOS launchd user agent (~/Library/LaunchAgents/*.plist). Every agent is recorded so a NEW one shows as drift."""
     tool = "launchd"
@@ -1041,6 +1112,8 @@ ANALYZERS = {
     "cursor_hooks": analyze_cursor_hooks,
     "package_json": analyze_package_json,
     "shell_rc": analyze_shell_rc,
+    "python_pth": analyze_python_pth,
+    "python_startup": analyze_python_startup,
     "launch_agent": analyze_launch_agent,
     "autostart": analyze_autostart,
     "systemd_user": analyze_systemd_user,
