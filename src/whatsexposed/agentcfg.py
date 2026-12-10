@@ -64,6 +64,10 @@ SUSPICIOUS = [
     (re.compile(r"\bgit\s+clone\b[^\n]{0,1000}(?:&&|;|\|\|)\s{0,200}\S{0,200}(?:\.sh|\.py|\.mjs|\.js|\bbash|\bsh|\bnode|\bpython3?)\b", re.I),
      "clones a repository and runs code from it"),
     (_DownloadThenRun(), "downloads a file and runs it"),
+    # PowerShell: Invoke-Expression on downloaded text, in either order (iex (iwr URL), iwr URL | iex, (New-Object Net.WebClient).DownloadString)
+    (re.compile(r"\b(?:iex|invoke-expression)\b[^\n]{0,400}\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|webclient)\b"
+                r"|\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n]{0,400}\|\s*(?:iex|invoke-expression)\b"
+                r"|\bdownloadstring\s*\(", re.I), "downloads and executes PowerShell"),
 ]
 _NETWORK = re.compile(r"\b(curl|wget|nc|ncat|socat|scp|sftp|ftp)\b|\bssh\s|https?://", re.I)
 

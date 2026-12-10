@@ -314,7 +314,7 @@ def _is_reference_or_expression(val: str) -> bool:
     return False
 
 
-def _looks_like_secret_value(val: str) -> bool:
+def _looks_like_secret_value(val: str, in_url: bool = False) -> bool:
     if _is_reference_or_expression(val):
         return False
     if PLACEHOLDER.search(val):
@@ -340,7 +340,8 @@ def _looks_like_secret_value(val: str) -> bool:
         return False
     # CamelCase / PascalCase identifier with an occasional version digit ("HarnessRouteV2Name"): every lowercase run
     # follows a capital. A random token almost always has a digit followed by a lowercase letter, so it never fits.
-    if re.search(r"[a-z]", val) and re.fullmatch(r"[a-z]*(?:[A-Z][a-z]*[0-9]{0,3}){3,}", val):
+    # (Not applied to a password inside a URL: there the position says it is a credential, and a random value can look like this.)
+    if not in_url and re.search(r"[a-z]", val) and re.fullmatch(r"[a-z]*(?:[A-Z][a-z]*[0-9]{0,3}){3,}", val):
         return False
     if re.fullmatch(r"[a-z0-9]+(?:[-_.][a-z0-9]+)+", val):  # kebab/snake-case identifier such as "azure-client-secret-2"
         return False
@@ -499,7 +500,7 @@ def scan_text(
                             ("cred.bearer_token", "Bearer token in an Authorization header", ASSIGN_BEARER)):
         for m in rx.finditer(text):
             val = m.group("val")
-            if overlaps(m.start("val"), m.end("val")) or not _looks_like_secret_value(val) \
+            if overlaps(m.start("val"), m.end("val")) or not _looks_like_secret_value(val, in_url=(rule == "cred.url_password")) \
                     or _in_comment(text, m.start("val")):
                 continue
             taken.append((m.start("val"), m.end("val")))
