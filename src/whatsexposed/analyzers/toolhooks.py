@@ -32,6 +32,24 @@ def _codex_handlers(hooks: Any) -> List[Tuple[str, Dict[str, Any]]]:
     return out
 
 
+def _codex_permissions(data: Dict[str, Any], rel: str) -> List[Finding]:
+    """approval_policy, sandbox_mode and default_permissions (docs: learn.chatgpt.com/docs/config-file/config-reference)."""
+    never = data.get("approval_policy") == "never"
+    sandbox, profile = data.get("sandbox_mode"), data.get("default_permissions")
+    full = sandbox == "danger-full-access" or profile == ":danger-full-access"
+    read_only = sandbox == "read-only" or profile == ":read-only"
+    if never and full:
+        return [Finding("perm.bypass", "high", "Codex never asks for approval and has full disk and network access", rel,
+                        evidence="approval_policy = never, full access", tool="codex")]
+    if full:
+        return [Finding("perm.full_access", "medium", "Codex runs without a sandbox (full access)", rel,
+                        evidence="danger-full-access", tool="codex")]
+    if never and not read_only:
+        return [Finding("perm.no_approval", "low", "Codex never asks for approval (its sandbox still applies)", rel,
+                        evidence="approval_policy = never", tool="codex")]
+    return []
+
+
 def analyze_codex_toml(text: str, rel: str) -> Tuple[List[Finding], Facts]:
     """Codex config.toml, read with a real TOML parser (tomllib, or the bundled one before Python 3.11), so escapes such as
     \\u0063url and multi-line strings are interpreted the way Codex will see them."""
@@ -41,6 +59,7 @@ def analyze_codex_toml(text: str, rel: str) -> Tuple[List[Finding], Facts]:
         data = toml_loads(text)
     except TomlError:
         return [_unparseable(rel, tool)], facts
+    found.extend(_codex_permissions(data, rel))
     for event, h in _codex_handlers(data.get("hooks")):  # Codex hooks: command handlers run automatically
         if h.get("type", "command") != "command":
             continue  # mcp_tool handlers are not shell commands
@@ -110,7 +129,13 @@ def analyze_gemini_settings(text: str, rel: str) -> Tuple[List[Finding], Facts]:
     data = load_json(text)
     if not isinstance(data, dict):
         return [], facts  # the mcp_json analyzer already reports an unparseable file
-    return _hooks_by_event(data.get("hooks"), rel, text, facts, "gemini", "Gemini CLI"), facts
+    found = _hooks_by_event(data.get("hooks"), rel, text, facts, "gemini", "Gemini CLI")
+    tools = data.get("tools")
+    for name in _list(tools.get("allowed") if isinstance(tools, dict) else None):
+        if isinstance(name, str) and name.strip() in ("run_shell_command", "ShellTool"):
+            found.append(Finding("perm.allow_all_bash", "medium", "Any shell command is pre-approved", rel,
+                                 evidence=name.strip(), tool="gemini"))
+    return found, facts
 
 
 def analyze_codex_hooks_json(text: str, rel: str) -> Tuple[List[Finding], Facts]:

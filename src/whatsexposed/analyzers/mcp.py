@@ -62,6 +62,31 @@ def _first_package(args: List[str]) -> str:
     return ""
 
 
+_RUNS_OR_WRITES = re.compile(r"exec|shell|command|terminal|bash|write|delete|^run", re.I)
+
+
+def _auto_approve_findings(cfg: Any, label: str, rel: str, text: str, tool: str) -> List[Finding]:
+    """Tools a server entry lets the agent call without asking: `autoApprove` (Cline) and `alwaysAllow` (Roo Code; "*" = all),
+    and Gemini CLI's `trust: true` (every tool of that server)."""
+    found: List[Finding] = []
+    for key in ("autoApprove", "alwaysAllow"):
+        names = [n for n in _list(cfg.get(key)) if isinstance(n, str) and n.strip()]
+        if not names:
+            continue
+        risky = [n for n in names if _RUNS_OR_WRITES.search(n)]
+        if "*" in names:
+            rule, severity, title = "mcp.auto_approve_all", "high", label + " has every tool pre-approved"
+        else:
+            rule, severity = "mcp.auto_approve_tools", "medium" if risky else "low"
+            title = label + " has tools pre-approved" + (", including ones that sound able to run or change things" if risky else "")
+        found.append(Finding(rule, severity, title, rel, detail="The agent calls these without asking you.",
+                             line=_line_of(text, key), evidence=_short("%s: %s" % (key, ", ".join(risky or names))), tool=tool))
+    if cfg.get("trust") is True and posixpath.basename(posixpath.dirname(rel)) == ".gemini":
+        found.append(Finding("mcp.auto_approve_server", "medium", label + " is trusted, so its tools run without confirmation", rel,
+                             line=_line_of(text, "trust"), evidence="trust: true", tool=tool))
+    return found
+
+
 def _mcp_from_mapping(servers: Any, rel: str, text: str, facts: Facts, tool: str) -> List[Finding]:
     found: List[Finding] = []
     if not isinstance(servers, dict):
@@ -120,6 +145,7 @@ def _mcp_from_mapping(servers: Any, rel: str, text: str, facts: Facts, tool: str
                             rel, detail="Pin an exact version (name@1.2.3) so a hijacked release is not pulled in automatically.",
                             line=line, evidence=_short(full), tool=tool)
                 )
+        found.extend(_auto_approve_findings(cfg, label, rel, text, tool))
         url = cfg.get("url")
         if isinstance(url, str) and url:
             local = re.match(r"https?://(localhost|127\.0\.0\.1|\[::1\])([:/]|$)", url)

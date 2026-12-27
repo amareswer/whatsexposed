@@ -36,7 +36,8 @@ CRED_STORES = (
     ".vault-token",
 )
 
-MCP_NAMES = {".mcp.json", "mcp.json", "mcp_config.json", "claude_desktop_config.json", ".claude.json"}
+MCP_NAMES = {".mcp.json", "mcp.json", "mcp_config.json", "claude_desktop_config.json", ".claude.json",
+             "cline_mcp_settings.json"}
 INSTRUCTION_NAMES = {
     "claude.md",
     "agents.md",
@@ -67,6 +68,7 @@ HOME_PATHS = (
     ".claude/settings.local.json",
     ".claude/CLAUDE.md",
     ".claude.json",
+    ".cline/data/settings/cline_mcp_settings.json",
     ".cursor/mcp.json",
     ".cursor/hooks.json",
     ".codex/config.toml",

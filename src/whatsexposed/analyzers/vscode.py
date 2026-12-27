@@ -105,9 +105,19 @@ def analyze_vscode_tasks(text: str, rel: str) -> Tuple[List[Finding], Facts]:
 
 
 def _vscode_settings_findings(settings: Any, rel: str) -> List[Finding]:
-    if isinstance(settings, dict) and settings.get("task.allowAutomaticTasks") == "on":
-        return [Finding("task.auto_allowed", "medium", "Automatic tasks are allowed without a prompt", rel, tool="vscode")]
-    return []
+    found: List[Finding] = []
+    if not isinstance(settings, dict):
+        return found
+    if settings.get("task.allowAutomaticTasks") == "on":
+        found.append(Finding("task.auto_allowed", "medium", "Automatic tasks are allowed without a prompt", rel, tool="vscode"))
+    chat = settings.get("chat.defaultConfiguration")
+    for key, on in (("chat.tools.global.autoApprove", settings.get("chat.tools.global.autoApprove") is True),
+                    ("chat.defaultConfiguration", isinstance(chat, dict) and chat.get("approvals") == "allowAll")):
+        if on:
+            found.append(Finding("perm.bypass", "high", "VS Code agent tools are all auto-approved", rel, evidence=key,
+                                 detail="VS Code documents the global switch as a user setting; in a shared project file it is unexpected.",
+                                 tool="vscode"))
+    return found
 
 
 def analyze_vscode_settings(text: str, rel: str) -> Tuple[List[Finding], Facts]:
